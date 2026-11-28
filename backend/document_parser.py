@@ -12,9 +12,6 @@ import os
 import zipfile
 from typing import BinaryIO
 
-import docx
-import pptx
-import pypdf
 from fastapi import HTTPException
 
 from game_logic import sanitize_document_text
@@ -70,6 +67,8 @@ def _extract_pdf(stream: BinaryIO, filename: str) -> str:
             f"File '{filename}' does not appear to be a valid PDF (invalid header)."
         )
 
+    import pypdf
+
     stream.seek(0)
     try:
         reader = pypdf.PdfReader(stream)
@@ -120,6 +119,8 @@ def _extract_docx(stream: BinaryIO, filename: str) -> str:
         raise DocumentParsingError(
             f"File '{filename}' is corrupted or not a valid DOCX archive: {exc}"
         ) from exc
+
+    import docx
 
     stream.seek(0)
     try:
@@ -175,6 +176,8 @@ def _extract_pptx(stream: BinaryIO, filename: str) -> str:
         raise DocumentParsingError(
             f"File '{filename}' is corrupted or not a valid PPTX archive: {exc}"
         ) from exc
+
+    import pptx
 
     stream.seek(0)
     try:

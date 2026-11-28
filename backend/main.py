@@ -8,6 +8,7 @@ in memory and validates player submissions server-side.
 
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 import os
@@ -18,7 +19,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import ValidationError
 
@@ -79,17 +80,47 @@ from gemini_service import (
     InsufficientMaterialError,
     TopicDocumentMismatchError,
     TopicRejectedError,
+    bind_request_telemetry,
     build_generation_prompt,
     create_gemini_client,
     generate_gauntlet_with_gemini,
     generate_hint_with_gemini,
     identify_document_topic,
+    reset_request_telemetry,
     validate_topic_document_relevance,
 )
 
 # ---------------------------------------------------------------------------
-# App setup
+# App setup & Boot/Cold-Start Tracking
 # ---------------------------------------------------------------------------
+
+MODULE_LOAD_TIME_MONOTONIC = time.monotonic()
+
+_first_generate_lock = threading.Lock()
+_has_served_generate_request = False
+_http_request_start_var: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "omniquest_http_request_start", default=None
+)
+
+
+def _consume_first_generate_flag() -> bool:
+    """Atomically determine whether this is the first /generate-game request since process boot."""
+    global _has_served_generate_request
+    if _has_served_generate_request:
+        return False
+    with _first_generate_lock:
+        if not _has_served_generate_request:
+            _has_served_generate_request = True
+            return True
+        return False
+
+
+def reset_cold_start_tracking() -> None:
+    """Reset the first-request cold-start flag (intended for isolated tests)."""
+    global _has_served_generate_request
+    with _first_generate_lock:
+        _has_served_generate_request = False
+
 
 app = FastAPI(title="OmniQuest v0.9", version="0.9.0")
 
@@ -110,6 +141,19 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def capture_request_timing(request: Request, call_next: Any) -> Any:
+    """Record pre-validation HTTP entry time for /upload-document and /generate-game."""
+    if request.url.path in ("/upload-document", "/generate-game"):
+        token = _http_request_start_var.set(time.perf_counter())
+        try:
+            return await call_next(request)
+        finally:
+            _http_request_start_var.reset(token)
+    return await call_next(request)
+
 
 FALLBACK_PATH = Path(__file__).with_name("fallback_gauntlet.json")
 EXPECTED_GAUNTLET_LENGTH = DEFAULT_QUESTION_COUNT
@@ -301,33 +345,81 @@ async def upload_document(file: UploadFile = File(...)) -> UploadDocumentRespons
     Accept an uploaded document (PDF, DOCX, PPTX, TXT), validate size and format,
     and extract clean text in document order without executing any file content.
     """
+    request_id = uuid.uuid4().hex[:8]
+    http_start = _http_request_start_var.get()
+    t_enter = time.perf_counter()
     filename = file.filename or "uploaded_document.txt"
-    try:
-        content = await file.read()
-    except Exception as exc:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Failed to read uploaded file '{filename}': {exc}",
-        ) from exc
+    file_ext = Path(filename).suffix.lower()[:12] or "none"
+
+    read_ms = 0.0
+    parse_ms = 0.0
+    byte_size = 0
+    char_count = 0
+    word_count = 0
+    outcome = "ok"
 
     try:
-        extracted_text = extract_text_from_file(content, filename)
-    except (DocumentParsingError, FileTooLargeError):
-        raise
-    except Exception as exc:
-        logger.exception("Unexpected error parsing document '%s'", filename)
-        raise HTTPException(
-            status_code=400,
-            detail=f"Unable to process file '{filename}': {exc}",
-        ) from exc
+        t_read = time.perf_counter()
+        try:
+            content = await file.read()
+        except Exception as exc:
+            outcome = type(exc).__name__
+            raise HTTPException(
+                status_code=400,
+                detail=f"Failed to read uploaded file '{filename}': {exc}",
+            ) from exc
+        finally:
+            read_ms = round((time.perf_counter() - t_read) * 1000, 2)
 
-    words = extracted_text.split()
-    return UploadDocumentResponse(
-        filename=filename,
-        text=extracted_text,
-        character_count=len(extracted_text),
-        word_count=len(words),
-    )
+        byte_size = len(content)
+        t_parse = time.perf_counter()
+        try:
+            extracted_text = extract_text_from_file(content, filename)
+        except (DocumentParsingError, FileTooLargeError) as exc:
+            outcome = type(exc).__name__
+            raise
+        except Exception as exc:
+            outcome = type(exc).__name__
+            logger.warning(
+                "Unexpected error parsing uploaded document (%s): %s",
+                file_ext,
+                type(exc).__name__,
+            )
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unable to process file '{filename}': {exc}",
+            ) from exc
+        finally:
+            parse_ms = round((time.perf_counter() - t_parse) * 1000, 2)
+
+        words = extracted_text.split()
+        char_count = len(extracted_text)
+        word_count = len(words)
+        return UploadDocumentResponse(
+            filename=filename,
+            text=extracted_text,
+            character_count=char_count,
+            word_count=word_count,
+        )
+    finally:
+        total_ms = round((time.perf_counter() - (http_start or t_enter)) * 1000, 2)
+        logger.info(
+            "perf.upload_document %s",
+            json.dumps(
+                {
+                    "request_id": request_id,
+                    "file_ext": file_ext,
+                    "byte_size": byte_size,
+                    "char_count": char_count,
+                    "word_count": word_count,
+                    "read_ms": read_ms,
+                    "parse_ms": parse_ms,
+                    "total_ms": total_ms,
+                    "outcome": outcome,
+                },
+                sort_keys=True,
+            ),
+        )
 
 
 @app.post("/generate-game", response_model=GenerateGameResponse)
@@ -336,6 +428,15 @@ def generate_game(request: GenerateGameRequest) -> GenerateGameResponse:
     Create a new game session with dynamic length (5, 10, 15, or 20 questions)
     from a topic or uploaded source material.
     """
+    request_id = uuid.uuid4().hex[:8]
+    http_start = _http_request_start_var.get()
+    t_enter = time.perf_counter()
+    is_first_generate_request = _consume_first_generate_flag()
+    uptime_ms = round((time.monotonic() - MODULE_LOAD_TIME_MONOTONIC) * 1000, 2)
+
+    telemetry: dict[str, Any] = {}
+    telemetry_token = bind_request_telemetry(telemetry)
+
     used_fallback = False
     is_strict_material = bool(
         request.source_text and request.generation_mode == "Strict Material Only"
@@ -343,97 +444,180 @@ def generate_game(request: GenerateGameRequest) -> GenerateGameResponse:
 
     has_topic = bool(request.topic and request.topic.strip())
     has_document = bool(request.source_text and request.source_text.strip())
+    source_char_len = len(request.source_text) if request.source_text else 0
 
-    if not has_topic and not has_document:
-        raise HTTPException(
-            status_code=400,
-            detail="Either a topic or an uploaded document must be provided.",
-        )
-
-    # Automatic Topic Identification (Empty Topic + Uploaded Document)
-    if not has_topic and has_document:
-        try:
-            identified = identify_document_topic(request.source_text)
-            request.topic = identified
-        except (AmbiguousDocumentError, InsufficientMaterialError) as exc:
-            raise HTTPException(status_code=400, detail=exc.reason) from exc
-        except HTTPException:
-            raise
-        except Exception as exc:
-            if is_strict_material:
-                raise HTTPException(
-                    status_code=500,
-                    detail=f"Topic identification failed: {exc}",
-                ) from exc
-            logger.exception("Topic identification failed; using fallback")
-            payload = load_fallback_gauntlet(question_count=request.question_count)
-            total_questions = len(payload.gauntlet)
-            session_id = store_session(payload, difficulty=request.difficulty)
-            return GenerateGameResponse(
-                session_id=session_id,
-                topic=payload.topic,
-                difficulty=request.difficulty,
-                power_up_limits=sessions[session_id]["power_up_limits"],
-                question_count=total_questions,
-                gauntlet=to_public_questions(payload),
-                tier_checkpoints=get_tier_checkpoints(total_questions),
-                tier_target_ip=get_tier_target_ip(5),
-                tier_progression_thresholds=TIER_PROGRESSION_THRESHOLDS.get(
-                    request.difficulty, TIER_PROGRESSION_THRESHOLDS["Medium"]
-                ),
-                is_fallback=True,
-                message="API unavailable, loading sample round.",
-            )
-
-    # Relevance Validation (Provided Topic + Uploaded Document)
-    elif has_topic and has_document:
-        try:
-            validate_topic_document_relevance(request.topic, request.source_text)
-        except (TopicDocumentMismatchError, AmbiguousDocumentError) as exc:
-            raise HTTPException(status_code=400, detail=exc.reason) from exc
-        except HTTPException:
-            raise
+    pydantic_ms = round((t_enter - http_start) * 1000, 2) if http_start is not None else 0.0
+    t_val_start = time.perf_counter()
+    validation_ms = pydantic_ms
+    topic_id_ms: float | None = None
+    relevance_ms: float | None = None
+    gemini_gen_ms: float | None = None
+    postprocess_ms = 0.0
+    serialization_ms = 0.0
+    outcome = "ok"
 
     try:
-        payload = generate_gauntlet_with_gemini(request)
-    except (TopicRejectedError, InsufficientMaterialError, TopicDocumentMismatchError, AmbiguousDocumentError) as exc:
-        # Topic is nonsensical, material is insufficient, or mismatch detected. Do not serve fallback.
-        raise HTTPException(status_code=400, detail=exc.reason) from exc
-    except Exception as exc:
-        # If Strict Material Only failed due to unexpected API/validation error, fail gracefully without fallback.
-        if is_strict_material:
-            logger.exception("Strict Material Only generation failed")
+        if not has_topic and not has_document:
+            outcome = "MissingTopicAndDocument"
             raise HTTPException(
-                status_code=500,
-                detail=f"Question generation failed: {exc}",
-            ) from exc
+                status_code=400,
+                detail="Either a topic or an uploaded document must be provided.",
+            )
+        validation_ms = round(pydantic_ms + (time.perf_counter() - t_val_start) * 1000, 2)
 
-        # For standard topic generation or AI Enhanced mode, fall back to sample round.
-        logger.exception("Gemini generation failed; loading fallback gauntlet")
-        payload = load_fallback_gauntlet(question_count=request.question_count)
-        used_fallback = True
+        # Automatic Topic Identification (Empty Topic + Uploaded Document)
+        if not has_topic and has_document:
+            t_topic = time.perf_counter()
+            try:
+                identified = identify_document_topic(request.source_text)
+                request.topic = identified
+            except (AmbiguousDocumentError, InsufficientMaterialError) as exc:
+                outcome = type(exc).__name__
+                raise HTTPException(status_code=400, detail=exc.reason) from exc
+            except HTTPException as exc:
+                outcome = type(exc).__name__
+                raise
+            except Exception as exc:
+                if is_strict_material:
+                    outcome = type(exc).__name__
+                    raise HTTPException(
+                        status_code=500,
+                        detail=f"Topic identification failed: {exc}",
+                    ) from exc
+                logger.warning("Topic identification failed (%s); using fallback", type(exc).__name__)
+                t_fb_post = time.perf_counter()
+                payload = load_fallback_gauntlet(question_count=request.question_count)
+                total_questions = len(payload.gauntlet)
+                session_id = store_session(payload, difficulty=request.difficulty)
+                postprocess_ms = round((time.perf_counter() - t_fb_post) * 1000, 2)
+                used_fallback = True
+                outcome = "fallback"
 
-    total_questions = len(payload.gauntlet)
-    session_id = store_session(payload, difficulty=request.difficulty)
-    response = GenerateGameResponse(
-        session_id=session_id,
-        topic=payload.topic or request.topic or "OmniQuest Challenge",
-        difficulty=request.difficulty,
-        power_up_limits=sessions[session_id]["power_up_limits"],
-        question_count=total_questions,
-        gauntlet=to_public_questions(payload),
-        tier_checkpoints=get_tier_checkpoints(total_questions),
-        tier_target_ip=get_tier_target_ip(5),
-        tier_progression_thresholds=TIER_PROGRESSION_THRESHOLDS.get(
-            request.difficulty, TIER_PROGRESSION_THRESHOLDS["Medium"]
-        ),
-    )
+                t_ser = time.perf_counter()
+                response = GenerateGameResponse(
+                    session_id=session_id,
+                    topic=payload.topic,
+                    difficulty=request.difficulty,
+                    power_up_limits=sessions[session_id]["power_up_limits"],
+                    question_count=total_questions,
+                    gauntlet=to_public_questions(payload),
+                    tier_checkpoints=get_tier_checkpoints(total_questions),
+                    tier_target_ip=get_tier_target_ip(5),
+                    tier_progression_thresholds=TIER_PROGRESSION_THRESHOLDS.get(
+                        request.difficulty, TIER_PROGRESSION_THRESHOLDS["Medium"]
+                    ),
+                    is_fallback=True,
+                    message="API unavailable, loading sample round.",
+                )
+                serialization_ms = round((time.perf_counter() - t_ser) * 1000, 2)
+                return response
+            finally:
+                topic_id_ms = round((time.perf_counter() - t_topic) * 1000, 2)
 
-    if used_fallback:
-        response.is_fallback = True
-        response.message = "API unavailable, loading sample round."
+        # Relevance Validation (Provided Topic + Uploaded Document)
+        elif has_topic and has_document:
+            t_rel = time.perf_counter()
+            try:
+                validate_topic_document_relevance(request.topic, request.source_text)
+            except (TopicDocumentMismatchError, AmbiguousDocumentError) as exc:
+                outcome = type(exc).__name__
+                raise HTTPException(status_code=400, detail=exc.reason) from exc
+            except HTTPException as exc:
+                outcome = type(exc).__name__
+                raise
+            finally:
+                relevance_ms = round((time.perf_counter() - t_rel) * 1000, 2)
 
-    return response
+        t_gen = time.perf_counter()
+        try:
+            payload = generate_gauntlet_with_gemini(request)
+            gemini_gen_ms = telemetry.get("gemini_gen_ms")
+            if gemini_gen_ms is None:
+                # Fallback measurement when generate_gauntlet_with_gemini is mocked in tests
+                gemini_gen_ms = round((time.perf_counter() - t_gen) * 1000, 2)
+        except (TopicRejectedError, InsufficientMaterialError, TopicDocumentMismatchError, AmbiguousDocumentError) as exc:
+            outcome = type(exc).__name__
+            gemini_gen_ms = telemetry.get("gemini_gen_ms") or round((time.perf_counter() - t_gen) * 1000, 2)
+            # Topic is nonsensical, material is insufficient, or mismatch detected. Do not serve fallback.
+            raise HTTPException(status_code=400, detail=exc.reason) from exc
+        except Exception as exc:
+            gemini_gen_ms = telemetry.get("gemini_gen_ms") or round((time.perf_counter() - t_gen) * 1000, 2)
+            # If Strict Material Only failed due to unexpected API/validation error, fail gracefully without fallback.
+            if is_strict_material:
+                outcome = type(exc).__name__
+                logger.warning("Strict Material Only generation failed (%s)", type(exc).__name__)
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"Question generation failed: {exc}",
+                ) from exc
+
+            # For standard topic generation or AI Enhanced mode, fall back to sample round.
+            logger.warning("Gemini generation failed (%s); loading fallback gauntlet", type(exc).__name__)
+            payload = load_fallback_gauntlet(question_count=request.question_count)
+            used_fallback = True
+            outcome = "fallback"
+
+        t_post = time.perf_counter()
+        total_questions = len(payload.gauntlet)
+        session_id = store_session(payload, difficulty=request.difficulty)
+        gen_postprocess_ms = float(telemetry.get("gen_postprocess_ms") or 0.0)
+        postprocess_ms = round(gen_postprocess_ms + (time.perf_counter() - t_post) * 1000, 2)
+
+        t_ser = time.perf_counter()
+        response = GenerateGameResponse(
+            session_id=session_id,
+            topic=payload.topic or request.topic or "OmniQuest Challenge",
+            difficulty=request.difficulty,
+            power_up_limits=sessions[session_id]["power_up_limits"],
+            question_count=total_questions,
+            gauntlet=to_public_questions(payload),
+            tier_checkpoints=get_tier_checkpoints(total_questions),
+            tier_target_ip=get_tier_target_ip(5),
+            tier_progression_thresholds=TIER_PROGRESSION_THRESHOLDS.get(
+                request.difficulty, TIER_PROGRESSION_THRESHOLDS["Medium"]
+            ),
+        )
+
+        if used_fallback:
+            response.is_fallback = True
+            response.message = "API unavailable, loading sample round."
+
+        serialization_ms = round((time.perf_counter() - t_ser) * 1000, 2)
+        return response
+    finally:
+        reset_request_telemetry(telemetry_token)
+        total_ms = round((time.perf_counter() - (http_start or t_enter)) * 1000, 2)
+        logger.info(
+            "perf.generate_game %s",
+            json.dumps(
+                {
+                    "request_id": request_id,
+                    "is_first_generate_request": is_first_generate_request,
+                    "uptime_ms": uptime_ms,
+                    "validation_ms": validation_ms,
+                    "topic_id_ms": topic_id_ms,
+                    "relevance_ms": relevance_ms,
+                    "gemini_gen_ms": gemini_gen_ms,
+                    "postprocess_ms": postprocess_ms,
+                    "serialization_ms": serialization_ms,
+                    "total_ms": total_ms,
+                    "question_count": request.question_count,
+                    "difficulty": request.difficulty,
+                    "generation_mode": request.generation_mode,
+                    "has_topic": has_topic,
+                    "has_source": has_document,
+                    "source_char_len": source_char_len,
+                    "is_fallback": used_fallback,
+                    "outcome": outcome,
+                    "usage": {
+                        "topic_id": telemetry.get("topic_id_usage"),
+                        "relevance": telemetry.get("relevance_usage"),
+                        "generation": telemetry.get("gen_usage"),
+                    },
+                },
+                sort_keys=True,
+            ),
+        )
 
 
 @app.post("/forfeit-game", response_model=ForfeitGameResponse)

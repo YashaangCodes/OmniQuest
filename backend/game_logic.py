@@ -447,6 +447,11 @@ def sanitize_input_text(value: str, field_name: str) -> str:
     return sanitized
 
 
+_DOC_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ufeff]")
+_DOC_TRAILING_WS_RE = re.compile(r"[^\S\n]+$", re.MULTILINE)
+_DOC_MULTI_NEWLINES_RE = re.compile(r"\n{3,}")
+
+
 def sanitize_document_text(
     text: str,
     max_length: int | None = None,
@@ -472,19 +477,19 @@ def sanitize_document_text(
         raise ValueError("Document text cannot be empty or whitespace-only.")
 
     # 1. Normalize line endings: CRLF (\r\n) and CR (\r) -> LF (\n)
-    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n") if "\r" in text else text
 
     # 2. Strip null bytes, BOM, and unwanted ASCII control characters
     # Preserve tabs (\t, 0x09) and newlines (\n, 0x0A)
-    cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ufeff]", "", normalized)
+    cleaned = _DOC_CONTROL_CHARS_RE.sub("", normalized)
 
     # 3. Strip trailing whitespace per line while preserving indentation and newlines
-    lines = [re.sub(r"[^\S\n\t]+$", "", line) for line in cleaned.split("\n")]
-    cleaned = "\n".join(lines)
+    cleaned = _DOC_TRAILING_WS_RE.sub("", cleaned)
+
 
     # 4. Collapse excessive consecutive blank lines (3+ newlines -> 2 newlines),
     # preserving paragraph separation without unbounded empty space
-    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    cleaned = _DOC_MULTI_NEWLINES_RE.sub("\n\n", cleaned) if "\n\n\n" in cleaned else cleaned
 
     # 5. Trim leading and trailing whitespace of the whole document
     trimmed = cleaned.strip()
