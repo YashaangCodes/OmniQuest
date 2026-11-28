@@ -40,8 +40,8 @@ export default function RootLayout({
   children: React.ReactNode
 }>) {
   return (
-    <html lang="en" className="dark">
-      <body className="antialiased bg-[#080e20] text-[#edf1ff]">
+    <html lang="en" className="dark h-full overflow-hidden">
+      <body className="h-full m-0 overflow-hidden antialiased bg-[#080e20] text-[#edf1ff]">
         {children}
         {process.env.NODE_ENV === 'production' && <Analytics />}
       </body>

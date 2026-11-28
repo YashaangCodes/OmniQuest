@@ -309,7 +309,7 @@ export function OmniQuestApp() {
   const currentTab = screen.name === 'trophies' ? screen.tab ?? 'trophies' : undefined
 
   return (
-    <div className="app-shell flex h-dvh max-h-dvh w-full overflow-hidden bg-[#080e20] text-[#edf1ff]">
+    <div className="app-shell flex h-full max-h-full w-full overflow-hidden bg-[#080e20] text-[#edf1ff]">
       {/* Left Navigation Sidebar */}
       <SideNav
         currentView={screen.name}
@@ -323,7 +323,7 @@ export function OmniQuestApp() {
       />
 
       {/* Main Viewport Column */}
-      <div className="flex min-w-0 flex-1 flex-col h-full overflow-hidden">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col h-full overflow-hidden">
         <TopBar
           title={currentViewTitle}
           stats={stats}

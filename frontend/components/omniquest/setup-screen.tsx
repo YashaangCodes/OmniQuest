@@ -22,7 +22,6 @@ import {
 import { generateGame, uploadDocument } from '@/lib/api'
 import type { PublicQuestion } from '@/lib/quiz-data'
 import { formatDuration, getPlayerStats, type PlayerStats } from '@/lib/game-storage'
-import { HowToPlayModal } from './how-to-play-modal'
 
 export type Difficulty = 'Easy' | 'Medium' | 'Hard' | 'Expert'
 export type GenerationMode = 'strict' | 'enhanced'
@@ -67,7 +66,6 @@ export function SetupScreen({ onStart, onHowTo }: SetupScreenProps) {
   const [isLoading, setIsLoading] = useState(false)
   const [showColdStartWarning, setShowColdStartWarning] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [isHowToPlayOpen, setIsHowToPlayOpen] = useState(false)
 
   const coldStartTimerRef = useRef<number | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
@@ -192,7 +190,10 @@ export function SetupScreen({ onStart, onHowTo }: SetupScreenProps) {
   }
 
   return (
-    <div className="flex-1 min-h-0 overflow-y-auto px-4 py-4 sm:px-6 sm:py-5 lg:px-8">
+    <div
+      data-testid="setup-scroll-container"
+      className="flex-1 min-h-0 overflow-y-auto px-4 py-4 sm:px-6 sm:py-5 lg:px-8"
+    >
       <div className="mx-auto max-w-[1080px] space-y-5 pb-8">
         {/* Hero Section */}
         <section className="hero relative overflow-hidden rounded-2xl border border-[#2c3a63] p-5 sm:p-7 min-h-[210px]">
@@ -237,7 +238,10 @@ export function SetupScreen({ onStart, onHowTo }: SetupScreenProps) {
         </section>
 
         {/* Configuration Hub & Daily Challenge Grid */}
-        <div className="grid gap-5 xl:grid-cols-[minmax(0,1fr)_310px]">
+        <div
+          data-testid="setup-main-grid"
+          className="grid gap-5 xl:grid-cols-[minmax(0,1fr)_310px]"
+        >
           {/* Main Configuration Panel */}
           <section className="panel p-5 sm:p-6">
             <div className="mb-5 flex items-start justify-between">
@@ -366,7 +370,7 @@ export function SetupScreen({ onStart, onHowTo }: SetupScreenProps) {
                 <div className="field-label mb-1.5 flex items-center justify-between">
                   <span>Reference material</span>
                   <span className="font-normal normal-case tracking-normal text-[#697593]">
-                    PDF, DOCX, PPTX, TXT · Max 25MB (Optional)
+                    PDF, DOCX, PPTX, TXT · Max 10MB (Optional)
                   </span>
                 </div>
 
@@ -389,6 +393,9 @@ export function SetupScreen({ onStart, onHowTo }: SetupScreenProps) {
                       onClick={() => {
                         setUploadedFile(null)
                         setDocError(null)
+                        if (mode === 'strict') {
+                          setMode('enhanced')
+                        }
                         if (fileInputRef.current) fileInputRef.current.value = ''
                       }}
                       className="text-[#6e7a96] transition-colors hover:text-white"
@@ -440,7 +447,7 @@ export function SetupScreen({ onStart, onHowTo }: SetupScreenProps) {
                     onClick={() => setMode('strict')}
                     disabled={!uploadedFile}
                     title={!uploadedFile ? 'Upload a reference document first to enable strict mode' : undefined}
-                    className={`mode-button ${mode === 'strict' ? 'selected' : ''} ${
+                    className={`mode-button ${mode === 'strict' && uploadedFile ? 'selected' : ''} ${
                       !uploadedFile ? 'opacity-40 cursor-not-allowed' : ''
                     }`}
                   >
@@ -449,7 +456,7 @@ export function SetupScreen({ onStart, onHowTo }: SetupScreenProps) {
                       <strong>Strict material only</strong>
                       <small>Questions stay strictly inside your upload</small>
                     </span>
-                    {mode === 'strict' && <Check size={15} className="ml-auto" />}
+                    {mode === 'strict' && uploadedFile && <Check size={15} className="ml-auto" />}
                   </button>
 
                   <button
@@ -543,11 +550,8 @@ export function SetupScreen({ onStart, onHowTo }: SetupScreenProps) {
 
                 <button
                   type="button"
-                  onClick={() => {
-                    if (onHowTo) onHowTo()
-                    else setIsHowToPlayOpen(true)
-                  }}
-                  disabled={isLoading}
+                  onClick={() => onHowTo?.()}
+                  disabled={isLoading || !onHowTo}
                   className="secondary-button justify-center"
                 >
                   <CircleHelp size={15} /> How to play
@@ -637,13 +641,6 @@ export function SetupScreen({ onStart, onHowTo }: SetupScreenProps) {
           </aside>
         </div>
       </div>
-
-      {/* Functional How to Play Modal */}
-      <HowToPlayModal
-        isOpen={isHowToPlayOpen}
-        onClose={() => setIsHowToPlayOpen(false)}
-        onStart={() => handleSubmit()}
-      />
     </div>
   )
 }

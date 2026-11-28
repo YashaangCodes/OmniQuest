@@ -43,6 +43,87 @@ function getBestStreak(answers: AnswerRecord[]): number {
   return best
 }
 
+export const ACCURACY_DONUT_SIZE = 132
+export const ACCURACY_DONUT_STROKE = 12
+export const ACCURACY_DONUT_RADIUS = 58
+export const ACCURACY_DONUT_CIRCUMFERENCE = 2 * Math.PI * ACCURACY_DONUT_RADIUS
+
+export function getAccuracyDonutOffset(accuracy: number): number {
+  const clamped = Math.max(0, Math.min(100, accuracy))
+  return ACCURACY_DONUT_CIRCUMFERENCE * (1 - clamped / 100)
+}
+
+interface AccuracyDonutProps {
+  accuracy: number
+  correctCount: number
+  missedCount: number
+  hasAnswers: boolean
+}
+
+export function AccuracyDonut({
+  accuracy,
+  correctCount,
+  missedCount,
+  hasAnswers,
+}: AccuracyDonutProps) {
+  const clampedAccuracy = Math.max(0, Math.min(100, accuracy))
+  const strokeDashoffset = getAccuracyDonutOffset(clampedAccuracy)
+  const center = ACCURACY_DONUT_SIZE / 2
+
+  return (
+    <div
+      className="score-donut"
+      role="img"
+      aria-label={
+        hasAnswers
+          ? `${clampedAccuracy}% accuracy (${correctCount} correct, ${missedCount} missed)`
+          : '0% accuracy (no stages completed)'
+      }
+      style={
+        clampedAccuracy > 0
+          ? { filter: 'drop-shadow(0 0 12px rgba(115, 230, 168, 0.25))' }
+          : undefined
+      }
+    >
+      <svg
+        width={ACCURACY_DONUT_SIZE}
+        height={ACCURACY_DONUT_SIZE}
+        viewBox={`0 0 ${ACCURACY_DONUT_SIZE} ${ACCURACY_DONUT_SIZE}`}
+        className="absolute inset-0"
+        aria-hidden="true"
+      >
+        <circle
+          data-testid="accuracy-track-ring"
+          cx={center}
+          cy={center}
+          r={ACCURACY_DONUT_RADIUS}
+          fill="none"
+          stroke={hasAnswers ? '#f36e82' : '#202f51'}
+          strokeWidth={ACCURACY_DONUT_STROKE}
+        />
+        <circle
+          data-testid="accuracy-progress-ring"
+          cx={center}
+          cy={center}
+          r={ACCURACY_DONUT_RADIUS}
+          fill="none"
+          stroke="#73e6a8"
+          strokeWidth={ACCURACY_DONUT_STROKE}
+          strokeLinecap="butt"
+          strokeDasharray={ACCURACY_DONUT_CIRCUMFERENCE}
+          strokeDashoffset={strokeDashoffset}
+          strokeOpacity={clampedAccuracy === 0 ? 0 : 1}
+          transform={`rotate(-90 ${center} ${center})`}
+        />
+      </svg>
+      <div className="score-donut-label">
+        <strong>{clampedAccuracy}%</strong>
+        <span>accuracy</span>
+      </div>
+    </div>
+  )
+}
+
 export function ResultsScreen({
   topic,
   difficulty = 'Medium',
@@ -124,7 +205,7 @@ export function ResultsScreen({
   const unlockedPerfectRecall = answers.length > 0 && accuracy === 100
 
   return (
-    <main className="results-bg flex-1 overflow-y-auto p-4 sm:p-10">
+    <main className="results-bg flex-1 min-h-0 overflow-y-auto p-4 sm:p-10">
       <div className="mx-auto max-w-[920px] pb-12">
         {/* Header with Status Trophy/Badge */}
         <div className="mb-8 text-center">
@@ -228,18 +309,12 @@ export function ResultsScreen({
           <div className="panel p-6">
             <p className="eyebrow">Performance summary</p>
             <div className="mt-6 flex items-center justify-center">
-              <div
-                className="score-donut"
-                style={{
-                  borderRightColor: accuracy < 50 ? '#f36e82' : '#73e6a8',
-                  borderBottomColor: accuracy < 75 ? '#f36e82' : '#73e6a8',
-                }}
-              >
-                <div>
-                  <strong>{accuracy}%</strong>
-                  <span>accuracy</span>
-                </div>
-              </div>
+              <AccuracyDonut
+                accuracy={accuracy}
+                correctCount={correctCount}
+                missedCount={missedCount}
+                hasAnswers={answers.length > 0}
+              />
             </div>
 
             <div className="mt-5 flex justify-center gap-5 text-[10px] text-[#8591ad]">
