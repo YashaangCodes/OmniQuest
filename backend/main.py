@@ -67,6 +67,7 @@ from game_logic import (
     get_tier_target_ip,
     sanitize_document_text,
     sanitize_input_text,
+    should_pregenerate_hints,
     shuffle_question_options,
     slice_fallback_gauntlet,
     to_public_questions,
@@ -85,7 +86,6 @@ from gemini_service import (
     create_gemini_client,
     generate_gauntlet_with_gemini,
     generate_hint_with_gemini,
-    identify_document_topic,
     reset_request_telemetry,
     validate_topic_document_relevance,
 )
@@ -465,57 +465,10 @@ def generate_game(request: GenerateGameRequest) -> GenerateGameResponse:
             )
         validation_ms = round(pydantic_ms + (time.perf_counter() - t_val_start) * 1000, 2)
 
-        # Automatic Topic Identification (Empty Topic + Uploaded Document)
-        if not has_topic and has_document:
-            t_topic = time.perf_counter()
-            try:
-                identified = identify_document_topic(request.source_text)
-                request.topic = identified
-            except (AmbiguousDocumentError, InsufficientMaterialError) as exc:
-                outcome = type(exc).__name__
-                raise HTTPException(status_code=400, detail=exc.reason) from exc
-            except HTTPException as exc:
-                outcome = type(exc).__name__
-                raise
-            except Exception as exc:
-                if is_strict_material:
-                    outcome = type(exc).__name__
-                    raise HTTPException(
-                        status_code=500,
-                        detail=f"Topic identification failed: {exc}",
-                    ) from exc
-                logger.warning("Topic identification failed (%s); using fallback", type(exc).__name__)
-                t_fb_post = time.perf_counter()
-                payload = load_fallback_gauntlet(question_count=request.question_count)
-                total_questions = len(payload.gauntlet)
-                session_id = store_session(payload, difficulty=request.difficulty)
-                postprocess_ms = round((time.perf_counter() - t_fb_post) * 1000, 2)
-                used_fallback = True
-                outcome = "fallback"
-
-                t_ser = time.perf_counter()
-                response = GenerateGameResponse(
-                    session_id=session_id,
-                    topic=payload.topic,
-                    difficulty=request.difficulty,
-                    power_up_limits=sessions[session_id]["power_up_limits"],
-                    question_count=total_questions,
-                    gauntlet=to_public_questions(payload),
-                    tier_checkpoints=get_tier_checkpoints(total_questions),
-                    tier_target_ip=get_tier_target_ip(5),
-                    tier_progression_thresholds=TIER_PROGRESSION_THRESHOLDS.get(
-                        request.difficulty, TIER_PROGRESSION_THRESHOLDS["Medium"]
-                    ),
-                    is_fallback=True,
-                    message="API unavailable, loading sample round.",
-                )
-                serialization_ms = round((time.perf_counter() - t_ser) * 1000, 2)
-                return response
-            finally:
-                topic_id_ms = round((time.perf_counter() - t_topic) * 1000, 2)
-
         # Relevance Validation (Provided Topic + Uploaded Document)
-        elif has_topic and has_document:
+        # Note: Empty-topic + document combines topic identification + generation
+        # into a single Gemini call inside generate_gauntlet_with_gemini().
+        if has_topic and has_document:
             t_rel = time.perf_counter()
             try:
                 validate_topic_document_relevance(request.topic, request.source_text)
@@ -525,37 +478,72 @@ def generate_game(request: GenerateGameRequest) -> GenerateGameResponse:
             except HTTPException as exc:
                 outcome = type(exc).__name__
                 raise
+            except Exception as exc:
+                if is_strict_material:
+                    outcome = type(exc).__name__
+                    logger.warning(
+                        "Strict Material Only relevance check failed (%s)",
+                        type(exc).__name__,
+                    )
+                    raise HTTPException(
+                        status_code=500,
+                        detail=f"Question generation failed: {exc}",
+                    ) from exc
+                logger.warning(
+                    "Relevance validation failed (%s); loading fallback gauntlet",
+                    type(exc).__name__,
+                )
+                payload = load_fallback_gauntlet(question_count=request.question_count)
+                used_fallback = True
+                outcome = "fallback"
             finally:
                 relevance_ms = round((time.perf_counter() - t_rel) * 1000, 2)
 
-        t_gen = time.perf_counter()
-        try:
-            payload = generate_gauntlet_with_gemini(request)
-            gemini_gen_ms = telemetry.get("gemini_gen_ms")
-            if gemini_gen_ms is None:
-                # Fallback measurement when generate_gauntlet_with_gemini is mocked in tests
-                gemini_gen_ms = round((time.perf_counter() - t_gen) * 1000, 2)
-        except (TopicRejectedError, InsufficientMaterialError, TopicDocumentMismatchError, AmbiguousDocumentError) as exc:
-            outcome = type(exc).__name__
-            gemini_gen_ms = telemetry.get("gemini_gen_ms") or round((time.perf_counter() - t_gen) * 1000, 2)
-            # Topic is nonsensical, material is insufficient, or mismatch detected. Do not serve fallback.
-            raise HTTPException(status_code=400, detail=exc.reason) from exc
-        except Exception as exc:
-            gemini_gen_ms = telemetry.get("gemini_gen_ms") or round((time.perf_counter() - t_gen) * 1000, 2)
-            # If Strict Material Only failed due to unexpected API/validation error, fail gracefully without fallback.
-            if is_strict_material:
+        if not used_fallback:
+            t_gen = time.perf_counter()
+            try:
+                payload = generate_gauntlet_with_gemini(request)
+                gemini_gen_ms = telemetry.get("gemini_gen_ms")
+                if gemini_gen_ms is None:
+                    # Fallback measurement when generate_gauntlet_with_gemini is mocked in tests
+                    gemini_gen_ms = round((time.perf_counter() - t_gen) * 1000, 2)
+            except (
+                TopicRejectedError,
+                InsufficientMaterialError,
+                TopicDocumentMismatchError,
+                AmbiguousDocumentError,
+            ) as exc:
                 outcome = type(exc).__name__
-                logger.warning("Strict Material Only generation failed (%s)", type(exc).__name__)
-                raise HTTPException(
-                    status_code=500,
-                    detail=f"Question generation failed: {exc}",
-                ) from exc
+                gemini_gen_ms = (
+                    telemetry.get("gemini_gen_ms")
+                    or round((time.perf_counter() - t_gen) * 1000, 2)
+                )
+                # Topic is nonsensical, material is insufficient, ambiguous, or mismatch detected. Do not serve fallback.
+                raise HTTPException(status_code=400, detail=exc.reason) from exc
+            except Exception as exc:
+                gemini_gen_ms = (
+                    telemetry.get("gemini_gen_ms")
+                    or round((time.perf_counter() - t_gen) * 1000, 2)
+                )
+                # If Strict Material Only failed due to unexpected API/validation error, fail gracefully without fallback.
+                if is_strict_material:
+                    outcome = type(exc).__name__
+                    logger.warning(
+                        "Strict Material Only generation failed (%s)", type(exc).__name__
+                    )
+                    raise HTTPException(
+                        status_code=500,
+                        detail=f"Question generation failed: {exc}",
+                    ) from exc
 
-            # For standard topic generation or AI Enhanced mode, fall back to sample round.
-            logger.warning("Gemini generation failed (%s); loading fallback gauntlet", type(exc).__name__)
-            payload = load_fallback_gauntlet(question_count=request.question_count)
-            used_fallback = True
-            outcome = "fallback"
+                # For standard topic generation or AI Enhanced mode, fall back to sample round.
+                logger.warning(
+                    "Gemini generation failed (%s); loading fallback gauntlet",
+                    type(exc).__name__,
+                )
+                payload = load_fallback_gauntlet(question_count=request.question_count)
+                used_fallback = True
+                outcome = "fallback"
 
         t_post = time.perf_counter()
         total_questions = len(payload.gauntlet)
@@ -603,6 +591,10 @@ def generate_game(request: GenerateGameRequest) -> GenerateGameResponse:
                     "total_ms": total_ms,
                     "question_count": request.question_count,
                     "difficulty": request.difficulty,
+                    "hints_enabled": telemetry.get(
+                        "hints_enabled",
+                        should_pregenerate_hints(request.difficulty),
+                    ),
                     "generation_mode": request.generation_mode,
                     "has_topic": has_topic,
                     "has_source": has_document,

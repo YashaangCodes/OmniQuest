@@ -39,6 +39,17 @@ POWER_UP_LIMITS: dict[str, dict[str, int]] = {
     "Expert": {"hint": 0, "fifty_fifty": 0, "time_freeze": 0},
 }
 
+def should_pregenerate_hints(difficulty: str = "Medium") -> bool:
+    """Return True when the authoritative difficulty grants at least one AI Hint."""
+    normalized = (
+        difficulty.strip().capitalize()
+        if isinstance(difficulty, str) and difficulty.strip()
+        else "Medium"
+    )
+    limits = POWER_UP_LIMITS.get(normalized, POWER_UP_LIMITS["Medium"])
+    return limits.get("hint", 0) > 0
+
+
 # Progression thresholds required within each tier to qualify for advancement:
 # difficulty -> {from_tier: required_tier_local_ip (None means no requirement / automatic progression)}
 TIER_PROGRESSION_THRESHOLDS: dict[str, dict[int, int | None]] = {
@@ -330,8 +341,8 @@ def generate_bounded_placement_sequence(
 # ---------------------------------------------------------------------------
 
 
-class Question(BaseModel):
-    """One multiple-choice question in the gauntlet."""
+class QuestionWithoutHint(BaseModel):
+    """One multiple-choice question in a gauntlet without pre-generated hints."""
 
     stage: int = Field(description="Sequential stage number.")
     tier: int = Field(description="Difficulty tier 1-4 based on the stage.")
@@ -347,21 +358,6 @@ class Question(BaseModel):
     explanation: str = Field(
         description="A concise explanation of why the correct answer is right."
     )
-    hint: str | None = Field(
-        default=None,
-        description=(
-            "A concise, educational 1-2 sentence hint that guides reasoning toward "
-            "the correct concept without stating or revealing the correct answer."
-        ),
-    )
-
-    @field_validator("hint")
-    @classmethod
-    def _clean_hint(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        cleaned = value.strip()
-        return cleaned if cleaned else None
 
     @field_validator("question", "correct_answer", "explanation")
     @classmethod
@@ -382,8 +378,28 @@ class Question(BaseModel):
         return cleaned
 
 
-class GauntletPayload(BaseModel):
-    """Full Gemini (or fallback) payload."""
+class Question(QuestionWithoutHint):
+    """One multiple-choice question in the gauntlet."""
+
+    hint: str | None = Field(
+        default=None,
+        description=(
+            "A concise, educational 1-2 sentence hint that guides reasoning toward "
+            "the correct concept without stating or revealing the correct answer."
+        ),
+    )
+
+    @field_validator("hint")
+    @classmethod
+    def _clean_hint(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned if cleaned else None
+
+
+class _BaseGauntletPayload(BaseModel):
+    """Shared gauntlet envelope fields across hint-enabled and hintless schemas."""
 
     is_valid: bool = Field(
         default=True,
@@ -396,10 +412,31 @@ class GauntletPayload(BaseModel):
         default=None,
         description="Concise reason if is_valid is False.",
     )
+    topic_identifiable: bool = Field(
+        default=True,
+        description=(
+            "False when no topic was supplied and the document lacks a clear, "
+            "discernible primary subject."
+        ),
+    )
     topic: str = Field(
         default="",
         description="The subject of this gauntlet.",
     )
+
+
+class GauntletPayloadWithoutHint(_BaseGauntletPayload):
+    """Structured Gemini payload when AI Hints are not allocated for the difficulty."""
+
+    gauntlet: list[QuestionWithoutHint] = Field(
+        default_factory=list,
+        description="List of questions if is_valid is True.",
+    )
+
+
+class GauntletPayload(_BaseGauntletPayload):
+    """Full Gemini (or fallback) payload."""
+
     gauntlet: list[Question] = Field(
         default_factory=list,
         description="List of questions if is_valid is True.",

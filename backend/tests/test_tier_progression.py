@@ -488,8 +488,7 @@ def test_existing_document_generation_intact():
 def test_document_only_generation_omitted_difficulty_defaults_to_medium():
     """37. Document-only generation with omitted difficulty defaults to Medium."""
     sample_text = "Photosynthesis occurs in chloroplasts where chlorophyll absorbs sunlight." * 10
-    with patch("main.identify_document_topic", return_value="Photosynthesis"), \
-         patch("main.generate_gauntlet_with_gemini") as mock_gen:
+    with patch("main.generate_gauntlet_with_gemini") as mock_gen:
         mock_gen.return_value = _build_test_gauntlet(5)
         resp = client.post(
             "/generate-game",
@@ -504,8 +503,7 @@ def test_document_only_generation_omitted_difficulty_defaults_to_medium():
 def test_document_only_generation_null_difficulty_defaults_to_medium():
     """38. Document-only generation with null difficulty defaults to Medium."""
     sample_text = "Photosynthesis occurs in chloroplasts where chlorophyll absorbs sunlight." * 10
-    with patch("main.identify_document_topic", return_value="Photosynthesis"), \
-         patch("main.generate_gauntlet_with_gemini") as mock_gen:
+    with patch("main.generate_gauntlet_with_gemini") as mock_gen:
         mock_gen.return_value = _build_test_gauntlet(5)
         resp = client.post(
             "/generate-game",
@@ -518,8 +516,7 @@ def test_document_only_generation_null_difficulty_defaults_to_medium():
 def test_blank_or_whitespace_difficulty_defaults_to_medium():
     """39. Blank or whitespace-only difficulty defaults to Medium."""
     sample_text = "Photosynthesis occurs in chloroplasts where chlorophyll absorbs sunlight." * 10
-    with patch("main.identify_document_topic", return_value="Photosynthesis"), \
-         patch("main.generate_gauntlet_with_gemini") as mock_gen:
+    with patch("main.generate_gauntlet_with_gemini") as mock_gen:
         mock_gen.return_value = _build_test_gauntlet(5)
         resp = client.post(
             "/generate-game",

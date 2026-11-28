@@ -15,7 +15,7 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
-from main import app
+from main import app, sessions
 from game_logic import (
     GauntletPayload,
     GenerateGameRequest,
@@ -132,16 +132,18 @@ def test_endpoint_topic_only_succeeds():
 
 
 def test_endpoint_document_only_auto_identifies_topic():
-    """POST /generate-game with document and empty topic automatically identifies topic."""
+    """POST /generate-game with document and empty topic identifies topic in a single Gemini call."""
+    sessions_before = len(sessions)
     mock_payload = GauntletPayload(
         is_valid=True,
+        topic_identifiable=True,
         topic="The Maratha Empire",
         gauntlet=_make_dummy_questions(5, "The Maratha Empire"),
     )
-    with (
-        patch("main.identify_document_topic", return_value="The Maratha Empire") as mock_id,
-        patch("main.generate_gauntlet_with_gemini", return_value=mock_payload),
-    ):
+    mock_client = MagicMock()
+    mock_client.models.generate_content.return_value = MagicMock(parsed=mock_payload)
+
+    with patch("gemini_service.create_gemini_client", return_value=mock_client):
         resp = client.post(
             "/generate-game",
             json={
@@ -153,7 +155,8 @@ def test_endpoint_document_only_auto_identifies_topic():
         assert resp.status_code == 200
         data = resp.json()
         assert data["topic"] == "The Maratha Empire"
-        assert mock_id.called
+        assert mock_client.models.generate_content.call_count == 1
+        assert len(sessions) == sessions_before + 1
 
 
 def test_endpoint_relevant_topic_and_document_succeeds():
@@ -231,14 +234,22 @@ def test_endpoint_unrelated_topic_and_document_rejected():
 
 
 def test_endpoint_ambiguous_document_without_topic_rejected():
-    """POST /generate-game rejects ambiguous document when no topic is provided."""
-    with patch(
-        "main.identify_document_topic",
-        side_effect=AmbiguousDocumentError(
+    """POST /generate-game rejects ambiguous document when no topic is provided without creating a session."""
+    sessions_before = len(sessions)
+    mock_payload = GauntletPayload(
+        is_valid=False,
+        topic_identifiable=False,
+        topic="",
+        rejection_reason=(
             "The uploaded document does not contain sufficient clear information to automatically identify a primary topic. "
             "Please enter a topic manually."
         ),
-    ):
+        gauntlet=[],
+    )
+    mock_client = MagicMock()
+    mock_client.models.generate_content.return_value = MagicMock(parsed=mock_payload)
+
+    with patch("gemini_service.create_gemini_client", return_value=mock_client):
         resp = client.post(
             "/generate-game",
             json={
@@ -250,6 +261,8 @@ def test_endpoint_ambiguous_document_without_topic_rejected():
         assert resp.status_code == 400
         detail = resp.json()["detail"]
         assert "Please enter a topic manually" in detail
+        assert mock_client.models.generate_content.call_count == 1
+        assert len(sessions) == sessions_before
 
 
 # ---------------------------------------------------------------------------
@@ -403,13 +416,11 @@ def test_strict_material_only_document_only_success():
     """Verify Strict Material Only generates successfully with document-only input."""
     mock_payload = GauntletPayload(
         is_valid=True,
+        topic_identifiable=True,
         topic="Photosynthesis",
         gauntlet=_make_dummy_questions(5, "Photosynthesis"),
     )
-    with (
-        patch("main.identify_document_topic", return_value="Photosynthesis"),
-        patch("main.generate_gauntlet_with_gemini", return_value=mock_payload),
-    ):
+    with patch("main.generate_gauntlet_with_gemini", return_value=mock_payload):
         resp = client.post(
             "/generate-game",
             json={
@@ -428,12 +439,9 @@ def test_strict_material_only_document_only_success():
 
 def test_strict_material_only_document_only_insufficient_material_fails_cleanly():
     """Verify Strict Material Only never falls back to sample round when material is insufficient."""
-    with (
-        patch("main.identify_document_topic", return_value="Short Document"),
-        patch(
-            "main.generate_gauntlet_with_gemini",
-            side_effect=InsufficientMaterialError("Document lacks sufficient facts for 20 questions."),
-        ),
+    with patch(
+        "main.generate_gauntlet_with_gemini",
+        side_effect=InsufficientMaterialError("Document lacks sufficient facts for 20 questions."),
     ):
         resp = client.post(
             "/generate-game",
@@ -453,13 +461,11 @@ def test_ai_enhanced_document_only_success():
     """Verify AI Enhanced generates successfully with document-only input."""
     mock_payload = GauntletPayload(
         is_valid=True,
+        topic_identifiable=True,
         topic="Photosynthesis",
         gauntlet=_make_dummy_questions(10, "Photosynthesis"),
     )
-    with (
-        patch("main.identify_document_topic", return_value="Photosynthesis"),
-        patch("main.generate_gauntlet_with_gemini", return_value=mock_payload),
-    ):
+    with patch("main.generate_gauntlet_with_gemini", return_value=mock_payload):
         resp = client.post(
             "/generate-game",
             json={
