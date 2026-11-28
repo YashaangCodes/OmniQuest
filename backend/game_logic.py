@@ -563,6 +563,21 @@ class GenerateGameRequest(BaseModel):
     document_id: str | None = Field(default=None, max_length=128)
     document_token: str | None = Field(default=None, max_length=256)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_empty_source_for_doc_ref(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            raw_doc_id = data.get("document_id")
+            raw_doc_token = data.get("document_token")
+            has_doc_id = isinstance(raw_doc_id, str) and bool(raw_doc_id.strip())
+            has_doc_token = isinstance(raw_doc_token, str) and bool(raw_doc_token.strip())
+            if has_doc_id and has_doc_token:
+                src = data.get("source_text")
+                if isinstance(src, str) and not src.strip():
+                    data = dict(data)
+                    data["source_text"] = None
+        return data
+
     @field_validator("topic", mode="before")
     @classmethod
     def _validate_topic(cls, value: Any) -> str | None:
@@ -610,8 +625,12 @@ class GenerateGameRequest(BaseModel):
     def _validate_topic_and_document_combination(self) -> GenerateGameRequest:
         has_topic = bool(self.topic and self.topic.strip())
         has_document = bool(self.source_text and self.source_text.strip())
+        has_doc_ref = bool(
+            (self.document_id and self.document_id.strip())
+            or (self.document_token and self.document_token.strip())
+        )
 
-        if not has_topic and not has_document:
+        if not has_topic and not has_document and not has_doc_ref:
             raise ValueError("Either a topic or an uploaded document must be provided.")
         return self
 
@@ -743,6 +762,9 @@ class UploadDocumentResponse(BaseModel):
     word_count: int
     document_id: str | None = None
     document_token: str | None = None
+    has_visual_content: bool | None = None
+    is_scanned_only: bool | None = None
+    unit_count: int | None = None
 
 
 def has_reasonable_option_length_balance(

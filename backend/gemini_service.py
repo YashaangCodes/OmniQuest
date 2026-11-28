@@ -1081,3 +1081,54 @@ def generate_hint_with_gemini(
     except Exception as exc:
         logger.warning("Gemini hint generation failed (%s). Using fallback hint.", type(exc).__name__)
         return generate_fallback_hint(topic, question, explanation, correct_answer)
+
+
+def extract_visual_context_with_gemini(
+    prepared_context: Any,
+    client: genai.Client | None = None,
+    *,
+    max_images_per_batch: int = 5,
+    max_concurrency: int = 1,
+    timeout_ms: int = GENERATION_TIMEOUT_MS,
+) -> Any:
+    """
+    Execute bounded Gemini Vision OCR & visual-understanding extraction on a Phase 5A
+    PreparedVisualContext using the singleton Gemini client and MINIMAL thinking level.
+    """
+    from vision_service import run_vision_extraction
+
+    if client is None:
+        client = create_gemini_client()
+
+    return run_vision_extraction(
+        prepared_context,
+        client=client,
+        model_name=GEMINI_MODEL,
+        thinking_level=CLASSIFICATION_THINKING_LEVEL,
+        timeout_ms=timeout_ms,
+        retry_options=DEFAULT_RETRY_OPTIONS,
+        usage_extractor=_extract_usage_metadata,
+        telemetry_recorder=_record_telemetry,
+        max_images_per_batch=max_images_per_batch,
+        max_concurrency=max_concurrency,
+    )
+
+
+def merge_unified_document_context(
+    extracted_doc: Any,
+    *,
+    prepared_context: Any = None,
+    vision_result: Any = None,
+    document_id: str | None = None,
+    max_chars: int | None = None,
+) -> Any:
+    """Merge Python-extracted text, native charts/notes, and Gemini Vision outputs."""
+    from vision_service import merge_unified_document_context as _merge_impl
+
+    return _merge_impl(
+        extracted_doc,
+        prepared_context=prepared_context,
+        vision_result=vision_result,
+        document_id=document_id,
+        max_chars=max_chars,
+    )

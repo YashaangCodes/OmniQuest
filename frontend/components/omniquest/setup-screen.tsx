@@ -57,6 +57,12 @@ export function SetupScreen({ onStart, onHowTo }: SetupScreenProps) {
     name: string
     sizeLabel: string
     text: string
+    wordCount: number
+    documentId: string | null
+    documentToken: string | null
+    hasVisualContent: boolean
+    isScannedOnly: boolean
+    unitCount: number | null
   } | null>(null)
   const [isUploadingDoc, setIsUploadingDoc] = useState(false)
   const [docError, setDocError] = useState<string | null>(null)
@@ -69,6 +75,7 @@ export function SetupScreen({ onStart, onHowTo }: SetupScreenProps) {
 
   const coldStartTimerRef = useRef<number | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const uploadRequestSeqRef = useRef(0)
 
   useEffect(() => {
     setStats(getPlayerStats())
@@ -82,31 +89,104 @@ export function SetupScreen({ onStart, onHowTo }: SetupScreenProps) {
     }
   }, [])
 
+  function formatUnitSummary(filename: string, unitCount?: number | null): string | null {
+    if (typeof unitCount !== 'number' || unitCount <= 0) return null
+    const lower = filename.toLowerCase()
+    if (lower.endsWith('.pdf')) {
+      return `${unitCount} ${unitCount === 1 ? 'page' : 'pages'}`
+    }
+    if (lower.endsWith('.pptx')) {
+      return `${unitCount} ${unitCount === 1 ? 'slide' : 'slides'}`
+    }
+    if (unitCount > 1) {
+      return `${unitCount} units`
+    }
+    return null
+  }
+
   async function handleFileProcess(file: File) {
     if (!file) return
+    const requestId = ++uploadRequestSeqRef.current
     setIsUploadingDoc(true)
     setDocError(null)
+    // Clear any prior upload & references so failed replacements never leave stale refs behind
+    setUploadedFile(null)
 
     try {
       const response = await uploadDocument(file)
+      if (requestId !== uploadRequestSeqRef.current) return
+
+      const rawDocId =
+        typeof response.document_id === 'string' && response.document_id.trim().length > 0
+          ? response.document_id
+          : null
+      const rawDocToken =
+        typeof response.document_token === 'string' && response.document_token.trim().length > 0
+          ? response.document_token
+          : null
+
+      if ((rawDocId && !rawDocToken) || (!rawDocId && rawDocToken)) {
+        throw new Error(
+          'Document upload returned an incomplete document reference. Please re-upload your file.',
+        )
+      }
+
+      const hasValidRefs = Boolean(rawDocId && rawDocToken)
+      const hasExtractedText =
+        typeof response.text === 'string' && response.text.trim().length > 0
+      if (!hasExtractedText && !hasValidRefs) {
+        throw new Error('Uploaded document contains no readable content or valid reference.')
+      }
+
       const sizeKb = Math.round(file.size / 1024)
       const sizeLabel = sizeKb > 1024 ? `${(sizeKb / 1024).toFixed(1)} MB` : `${sizeKb} KB`
+      const isScannedOnly = Boolean(response.is_scanned_only)
+      const hasVisualContent = Boolean(response.has_visual_content)
+      const unitCount = typeof response.unit_count === 'number' ? response.unit_count : null
+
+      const metaParts = [sizeLabel]
+      const unitLabel = formatUnitSummary(response.filename, unitCount)
+      if (unitLabel) {
+        metaParts.push(unitLabel)
+      }
+      if (isScannedOnly) {
+        metaParts.push('Scanned document detected')
+      } else {
+        metaParts.push(`${response.word_count.toLocaleString()} words`)
+        if (hasVisualContent) {
+          metaParts.push('Visual content detected')
+        }
+      }
 
       setUploadedFile({
         name: response.filename,
-        sizeLabel: `${sizeLabel} · ${response.word_count.toLocaleString()} words`,
-        text: response.text,
+        sizeLabel: metaParts.join(' · '),
+        text: response.text || '',
+        wordCount: response.word_count,
+        documentId: rawDocId,
+        documentToken: rawDocToken,
+        hasVisualContent,
+        isScannedOnly,
+        unitCount,
       })
     } catch (err: unknown) {
+      if (requestId !== uploadRequestSeqRef.current) return
+      setUploadedFile(null)
+      if (mode === 'strict') {
+        setMode('enhanced')
+      }
       const msg = err instanceof Error ? err.message : 'Failed to parse uploaded document.'
       setDocError(msg)
     } finally {
-      setIsUploadingDoc(false)
+      if (requestId === uploadRequestSeqRef.current) {
+        setIsUploadingDoc(false)
+      }
     }
   }
 
   function handleFileChange(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0]
+    e.target.value = ''
     if (file) {
       handleFileProcess(file)
     }
@@ -122,7 +202,8 @@ export function SetupScreen({ onStart, onHowTo }: SetupScreenProps) {
   }
 
   const trimmedTopic = topic.trim()
-  const hasDocument = Boolean(uploadedFile?.text)
+  const hasDocRefs = Boolean(uploadedFile?.documentId && uploadedFile?.documentToken)
+  const hasDocument = Boolean(hasDocRefs || uploadedFile?.text?.trim())
   const canSubmit = Boolean(trimmedTopic || hasDocument) && !isLoading && !isUploadingDoc
 
   async function handleSubmit(event?: React.FormEvent) {
@@ -142,7 +223,7 @@ export function SetupScreen({ onStart, onHowTo }: SetupScreenProps) {
       const baseLevel = targetLevel.trim() || 'General'
       const combinedLevel = `${baseLevel} - ${difficulty} Level`
       const generationModeParam =
-        mode === 'strict' && uploadedFile?.text
+        mode === 'strict' && hasDocument
           ? 'Strict Material Only'
           : 'AI Enhanced'
 
@@ -150,6 +231,8 @@ export function SetupScreen({ onStart, onHowTo }: SetupScreenProps) {
         question_count: length,
         difficulty,
         source_text: uploadedFile?.text || null,
+        document_id: uploadedFile?.documentId ?? null,
+        document_token: uploadedFile?.documentToken ?? null,
         generation_mode: generationModeParam,
       })
 
@@ -374,6 +457,15 @@ export function SetupScreen({ onStart, onHowTo }: SetupScreenProps) {
                   </span>
                 </div>
 
+                <input
+                  id="reference-material-input"
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".pdf,.docx,.pptx,.txt"
+                  className="sr-only"
+                  onChange={handleFileChange}
+                />
+
                 {isUploadingDoc ? (
                   <div className="file-selected justify-center">
                     <Loader2 size={18} className="animate-spin text-[#a78aff]" />
@@ -386,11 +478,20 @@ export function SetupScreen({ onStart, onHowTo }: SetupScreenProps) {
                     </div>
                     <div className="min-w-0 flex-1">
                       <p className="truncate text-xs font-bold text-white">{uploadedFile.name}</p>
-                      <p className="mt-0.5 text-[10px] text-[#7582a0]">{uploadedFile.sizeLabel} · Ready</p>
+                      <p className="mt-0.5 text-[10px] text-[#7582a0]">
+                        {uploadedFile.sizeLabel} ·{' '}
+                        {uploadedFile.isScannedOnly
+                          ? 'Ready (visual extraction runs on generate)'
+                          : uploadedFile.hasVisualContent
+                            ? 'Ready (visuals analyzed on generate)'
+                            : 'Ready'}
+                      </p>
                     </div>
                     <button
                       type="button"
                       onClick={() => {
+                        uploadRequestSeqRef.current += 1
+                        setIsUploadingDoc(false)
                         setUploadedFile(null)
                         setDocError(null)
                         if (mode === 'strict') {
@@ -406,6 +507,7 @@ export function SetupScreen({ onStart, onHowTo }: SetupScreenProps) {
                   </div>
                 ) : (
                   <label
+                    htmlFor="reference-material-input"
                     onDragOver={(e) => {
                       e.preventDefault()
                       setIsDragging(true)
@@ -423,13 +525,6 @@ export function SetupScreen({ onStart, onHowTo }: SetupScreenProps) {
                     <span className="text-[10px] text-[#677491]">
                       Generates questions grounded in your course materials
                     </span>
-                    <input
-                      ref={fileInputRef}
-                      type="file"
-                      accept=".pdf,.docx,.pptx,.txt"
-                      className="sr-only"
-                      onChange={handleFileChange}
-                    />
                   </label>
                 )}
 

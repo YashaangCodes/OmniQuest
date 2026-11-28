@@ -24,6 +24,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import ValidationError
 
 import document_parser
+import gemini_service
+import visual_extractor
 from document_parser import (
     DocumentParsingError,
     FileTooLargeError,
@@ -409,12 +411,13 @@ async def upload_document(file: UploadFile = File(...)) -> UploadDocumentRespons
         t_parse = time.perf_counter()
         try:
             extracted_doc = extract_document_structure(
-                content, filename, max_bytes=max_bytes
+                content, filename, max_bytes=max_bytes, allow_visual_only=True
             )
             extracted_text = extracted_doc.text
             unit_count = extracted_doc.unit_count
             visual_asset_count = len(extracted_doc.image_assets)
             has_visual_content = extracted_doc.has_visual_content
+            is_scanned_only = extracted_doc.is_scanned_only
         except (DocumentParsingError, FileTooLargeError) as exc:
             outcome = type(exc).__name__
             raise
@@ -458,6 +461,9 @@ async def upload_document(file: UploadFile = File(...)) -> UploadDocumentRespons
             word_count=word_count,
             document_id=stored_doc_id,
             document_token=doc_token,
+            has_visual_content=has_visual_content,
+            is_scanned_only=is_scanned_only,
+            unit_count=unit_count,
         )
     finally:
         total_ms = round((time.perf_counter() - (http_start or t_enter)) * 1000, 2)
@@ -483,6 +489,155 @@ async def upload_document(file: UploadFile = File(...)) -> UploadDocumentRespons
         )
 
 
+_MIN_PARTIAL_USABLE_EVIDENCE_CHARS = 60
+
+
+def _is_uninterpretable_vision_item(item: Any) -> bool:
+    return (
+        getattr(item, "status", "succeeded") == "uninterpretable"
+        or getattr(item, "confidence", None) == "uninterpretable"
+    )
+
+
+def _has_usable_vision_evidence(vision_result: Any) -> bool:
+    """Return True when Vision extracted at least one non-empty, readable finding."""
+    if vision_result is None:
+        return False
+    for item in getattr(vision_result, "items", []) or []:
+        if _is_uninterpretable_vision_item(item):
+            continue
+        for field_name in (
+            "ocr_text",
+            "visual_description",
+            "diagram_relationships",
+            "chart_interpretation",
+            "equation_interpretation",
+        ):
+            val = getattr(item, field_name, None)
+            if isinstance(val, str) and val.strip():
+                return True
+    return False
+
+
+def _count_usable_evidence_chars(extracted_doc: Any, vision_result: Any) -> int:
+    """Count surviving usable characters from Python text and readable Vision items."""
+    total = len((getattr(extracted_doc, "text", None) or "").strip())
+    if vision_result is None:
+        return total
+    for item in getattr(vision_result, "items", []) or []:
+        if _is_uninterpretable_vision_item(item):
+            continue
+        for field_name in (
+            "ocr_text",
+            "visual_description",
+            "diagram_relationships",
+            "chart_interpretation",
+            "equation_interpretation",
+        ):
+            val = getattr(item, field_name, None)
+            if isinstance(val, str) and val.strip():
+                total += len(val.strip())
+    return total
+
+
+def _resolve_authoritative_document(doc_id: str, doc_token: str) -> tuple[Any, bool]:
+    """
+    Resolve and cache server-authoritative UnifiedDocumentContext for a stored document.
+
+    Text-only documents skip Gemini Vision completely (0 Vision calls). Documents marked
+    `requires_vision_processing=True` run Phase 5A preparation and Phase 5B Gemini Vision
+    once per document under per-document concurrency coordination.
+    """
+
+    def _process(raw_bytes: bytes, extracted_doc: Any) -> tuple[Any | None, Any]:
+        doc = extracted_doc
+        if doc is None:
+            doc = extract_document_structure(
+                raw_bytes, "uploaded_document", allow_visual_only=True
+            )
+
+        if not getattr(doc, "requires_vision_processing", False):
+            unified_text_only = gemini_service.merge_unified_document_context(
+                doc, document_id=doc_id
+            )
+            return None, unified_text_only
+
+        prepared = visual_extractor.prepare_visual_context(
+            raw_bytes, doc, document_id=doc_id
+        )
+        vision_res = None
+        has_ready_images = any(
+            getattr(im, "status", None) == "ready" and getattr(im, "normalized_bytes", None)
+            for im in (getattr(prepared, "images", None) or [])
+        )
+        if prepared.pdf_batches or has_ready_images:
+            vision_res = gemini_service.extract_visual_context_with_gemini(prepared)
+        unified_ctx = gemini_service.merge_unified_document_context(
+            doc,
+            prepared_context=prepared,
+            vision_result=vision_res,
+            document_id=doc_id,
+        )
+        return vision_res, unified_ctx
+
+    return get_temp_document_store().get_or_process_unified_context(
+        doc_id, doc_token, _process
+    )
+
+
+def _rollback_session(session_id: str) -> None:
+    """Safely remove a newly created session and its lock entry if binding/setup fails."""
+    sessions.pop(session_id, None)
+    with sessions_meta_lock:
+        session_locks.pop(session_id, None)
+
+
+def _store_and_bind_session_or_rollback(
+    payload: GauntletPayload,
+    *,
+    difficulty: str,
+    topic: str | None,
+    question_count: int,
+    used_fallback: bool,
+    doc_id: str | None,
+    doc_token: str | None,
+) -> GenerateGameResponse:
+    """
+    Create the session, build the response payload, and atomically bind any document
+    reference last so failed bindings leave zero orphaned sessions or dangling bindings.
+    """
+    session_id = store_session(payload, difficulty=difficulty)
+    try:
+        total_questions = len(payload.gauntlet)
+        response = GenerateGameResponse(
+            session_id=session_id,
+            topic=payload.topic or topic or "OmniQuest Challenge",
+            difficulty=difficulty,
+            power_up_limits=sessions[session_id]["power_up_limits"],
+            question_count=total_questions,
+            gauntlet=to_public_questions(payload),
+            tier_checkpoints=get_tier_checkpoints(total_questions),
+            tier_target_ip=get_tier_target_ip(5),
+            tier_progression_thresholds=TIER_PROGRESSION_THRESHOLDS.get(
+                difficulty, TIER_PROGRESSION_THRESHOLDS["Medium"]
+            ),
+        )
+        if used_fallback:
+            response.is_fallback = True
+            response.message = "API unavailable, loading sample round."
+
+        if doc_id and doc_token:
+            get_temp_document_store().verify_and_bind_session(
+                doc_id, doc_token, session_id
+            )
+            sessions[session_id]["document_id"] = doc_id
+
+        return response
+    except BaseException:
+        _rollback_session(session_id)
+        raise
+
+
 @app.post("/generate-game", response_model=GenerateGameResponse)
 def generate_game(request: GenerateGameRequest) -> GenerateGameResponse:
     """
@@ -498,13 +653,33 @@ def generate_game(request: GenerateGameRequest) -> GenerateGameResponse:
     telemetry: dict[str, Any] = {}
     telemetry_token = bind_request_telemetry(telemetry)
 
-    used_fallback = False
-    is_strict_material = bool(
-        request.source_text and request.generation_mode == "Strict Material Only"
+    effective_request = request
+    doc_id = (
+        request.document_id.strip()
+        if isinstance(request.document_id, str) and request.document_id.strip()
+        else None
     )
+    doc_token = (
+        request.document_token.strip()
+        if isinstance(request.document_token, str) and request.document_token.strip()
+        else None
+    )
+    used_fallback = False
+    used_document_reference = False
+    vision_status: str | None = None
+    vision_cache_hit: bool | None = None
+    vision_ms: float | None = None
+    vision_missing_location_count: int | None = None
+    unified_context_truncated: bool | None = None
+    unified_omitted_location_count: int | None = None
+    vision_usage: dict[str, Any] | None = None
 
     has_topic = bool(request.topic and request.topic.strip())
     has_document = bool(request.source_text and request.source_text.strip())
+    is_strict_material = bool(
+        (has_document or doc_id or doc_token)
+        and request.generation_mode == "Strict Material Only"
+    )
     source_char_len = len(request.source_text) if request.source_text else 0
 
     pydantic_ms = round((t_enter - http_start) * 1000, 2) if http_start is not None else 0.0
@@ -518,27 +693,111 @@ def generate_game(request: GenerateGameRequest) -> GenerateGameResponse:
     outcome = "ok"
 
     try:
-        if not has_topic and not has_document:
-            outcome = "MissingTopicAndDocument"
-            raise HTTPException(
-                status_code=400,
-                detail="Either a topic or an uploaded document must be provided.",
-            )
-        if request.document_token and not request.document_id:
+        if doc_token and not doc_id:
             outcome = "InvalidDocumentReference"
             raise HTTPException(
                 status_code=400,
                 detail="document_id is required when document_token is provided.",
             )
-        if request.document_id:
+        if doc_id and not doc_token:
+            outcome = "InvalidDocumentReference"
+            raise HTTPException(
+                status_code=400,
+                detail="document_token is required when document_id is provided.",
+            )
+        if not has_topic and not has_document and not doc_id:
+            outcome = "MissingTopicAndDocument"
+            raise HTTPException(
+                status_code=400,
+                detail="Either a topic or an uploaded document must be provided.",
+            )
+
+        if doc_id and doc_token:
             try:
-                get_temp_document_store().get_metadata(
-                    request.document_id, request.document_token
-                )
+                get_temp_document_store().get_metadata(doc_id, doc_token)
             except (DocumentAccessError, DocumentNotFoundError) as exc:
                 outcome = type(exc).__name__
                 raise
-        validation_ms = round(pydantic_ms + (time.perf_counter() - t_val_start) * 1000, 2)
+
+            validation_ms = round(pydantic_ms + (time.perf_counter() - t_val_start) * 1000, 2)
+
+            t_vis = time.perf_counter()
+            try:
+                unified, vision_cache_hit = _resolve_authoritative_document(
+                    doc_id, doc_token
+                )
+            except (DocumentAccessError, DocumentNotFoundError, HTTPException) as exc:
+                outcome = type(exc).__name__
+                raise
+            except Exception as exc:
+                outcome = "VisionExtractionFailed"
+                logger.warning(
+                    "Authoritative document processing failed (%s)",
+                    type(exc).__name__,
+                )
+                raise HTTPException(
+                    status_code=502,
+                    detail="Visual document extraction failed; please retry generating your game.",
+                ) from exc
+            finally:
+                vision_ms = round((time.perf_counter() - t_vis) * 1000, 2)
+
+            used_document_reference = True
+            vision_status = unified.status
+            vision_missing_location_count = (
+                len(unified.vision_result.missing_locations)
+                if unified.vision_result is not None
+                else 0
+            )
+            unified_context_truncated = bool(unified.truncated)
+            unified_omitted_location_count = len(unified.omitted_locations)
+            if unified.vision_result is not None:
+                vision_usage = unified.vision_result.usage_totals
+
+            # Case D: total Vision extraction failure — clear error, no unrelated fallback, no session
+            if vision_status == "failed":
+                outcome = "VisionExtractionFailed"
+                raise HTTPException(
+                    status_code=502,
+                    detail="Visual document extraction failed; please retry generating your game.",
+                )
+
+            # Case E: scanned-only document yielded zero usable evidence
+            if (
+                unified.extracted_doc is not None
+                and unified.extracted_doc.is_scanned_only
+                and not _has_usable_vision_evidence(unified.vision_result)
+            ):
+                outcome = "UnreadableVisualDocument"
+                raise HTTPException(
+                    status_code=400,
+                    detail="Uploaded visual document yielded no readable or interpretable content for question generation.",
+                )
+
+            # Case C: partial Vision failure with insufficient remaining evidence
+            if vision_status == "partially_completed":
+                usable_chars = _count_usable_evidence_chars(
+                    unified.extracted_doc, unified.vision_result
+                )
+                if usable_chars < _MIN_PARTIAL_USABLE_EVIDENCE_CHARS and (
+                    is_strict_material or not has_topic
+                ):
+                    outcome = "InsufficientMaterialError"
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Insufficient readable material remaining after partial visual extraction failure for question generation.",
+                    )
+
+            # Server-authoritative source_text replaces any client-submitted source_text
+            effective_request = request.model_copy(
+                update={"source_text": unified.unified_text}
+            )
+            has_document = bool(
+                effective_request.source_text and effective_request.source_text.strip()
+            )
+            source_char_len = len(effective_request.source_text or "")
+        else:
+            validation_ms = round(pydantic_ms + (time.perf_counter() - t_val_start) * 1000, 2)
 
         # Relevance Validation (Provided Topic + Uploaded Document)
         # Note: Empty-topic + document combines topic identification + generation
@@ -546,7 +805,9 @@ def generate_game(request: GenerateGameRequest) -> GenerateGameResponse:
         if has_topic and has_document:
             t_rel = time.perf_counter()
             try:
-                validate_topic_document_relevance(request.topic, request.source_text)
+                validate_topic_document_relevance(
+                    effective_request.topic, effective_request.source_text
+                )
             except (TopicDocumentMismatchError, AmbiguousDocumentError) as exc:
                 outcome = type(exc).__name__
                 raise HTTPException(status_code=400, detail=exc.reason) from exc
@@ -568,7 +829,9 @@ def generate_game(request: GenerateGameRequest) -> GenerateGameResponse:
                     "Relevance validation failed (%s); loading fallback gauntlet",
                     type(exc).__name__,
                 )
-                payload = load_fallback_gauntlet(question_count=request.question_count)
+                payload = load_fallback_gauntlet(
+                    question_count=effective_request.question_count
+                )
                 used_fallback = True
                 outcome = "fallback"
             finally:
@@ -577,7 +840,7 @@ def generate_game(request: GenerateGameRequest) -> GenerateGameResponse:
         if not used_fallback:
             t_gen = time.perf_counter()
             try:
-                payload = generate_gauntlet_with_gemini(request)
+                payload = generate_gauntlet_with_gemini(effective_request)
                 gemini_gen_ms = telemetry.get("gemini_gen_ms")
                 if gemini_gen_ms is None:
                     # Fallback measurement when generate_gauntlet_with_gemini is mocked in tests
@@ -616,41 +879,33 @@ def generate_game(request: GenerateGameRequest) -> GenerateGameResponse:
                     "Gemini generation failed (%s); loading fallback gauntlet",
                     type(exc).__name__,
                 )
-                payload = load_fallback_gauntlet(question_count=request.question_count)
+                payload = load_fallback_gauntlet(
+                    question_count=effective_request.question_count
+                )
                 used_fallback = True
                 outcome = "fallback"
 
         t_post = time.perf_counter()
-        total_questions = len(payload.gauntlet)
-        session_id = store_session(payload, difficulty=request.difficulty)
-        if request.document_id:
-            get_temp_document_store().verify_and_bind_session(
-                request.document_id, request.document_token, session_id
+        try:
+            response = _store_and_bind_session_or_rollback(
+                payload,
+                difficulty=effective_request.difficulty,
+                topic=effective_request.topic,
+                question_count=effective_request.question_count,
+                used_fallback=used_fallback,
+                doc_id=doc_id,
+                doc_token=doc_token,
             )
-            sessions[session_id]["document_id"] = request.document_id
+        except (DocumentAccessError, DocumentNotFoundError, HTTPException) as exc:
+            outcome = type(exc).__name__
+            raise
+        except Exception as exc:
+            outcome = type(exc).__name__
+            raise
+
         gen_postprocess_ms = float(telemetry.get("gen_postprocess_ms") or 0.0)
         postprocess_ms = round(gen_postprocess_ms + (time.perf_counter() - t_post) * 1000, 2)
-
-        t_ser = time.perf_counter()
-        response = GenerateGameResponse(
-            session_id=session_id,
-            topic=payload.topic or request.topic or "OmniQuest Challenge",
-            difficulty=request.difficulty,
-            power_up_limits=sessions[session_id]["power_up_limits"],
-            question_count=total_questions,
-            gauntlet=to_public_questions(payload),
-            tier_checkpoints=get_tier_checkpoints(total_questions),
-            tier_target_ip=get_tier_target_ip(5),
-            tier_progression_thresholds=TIER_PROGRESSION_THRESHOLDS.get(
-                request.difficulty, TIER_PROGRESSION_THRESHOLDS["Medium"]
-            ),
-        )
-
-        if used_fallback:
-            response.is_fallback = True
-            response.message = "API unavailable, loading sample round."
-
-        serialization_ms = round((time.perf_counter() - t_ser) * 1000, 2)
+        serialization_ms = 0.0
         return response
     finally:
         reset_request_telemetry(telemetry_token)
@@ -663,6 +918,7 @@ def generate_game(request: GenerateGameRequest) -> GenerateGameResponse:
                     "is_first_generate_request": is_first_generate_request,
                     "uptime_ms": uptime_ms,
                     "validation_ms": validation_ms,
+                    "vision_ms": vision_ms,
                     "topic_id_ms": topic_id_ms,
                     "relevance_ms": relevance_ms,
                     "gemini_gen_ms": gemini_gen_ms,
@@ -678,10 +934,17 @@ def generate_game(request: GenerateGameRequest) -> GenerateGameResponse:
                     "generation_mode": request.generation_mode,
                     "has_topic": has_topic,
                     "has_source": has_document,
+                    "used_document_reference": used_document_reference,
+                    "vision_status": vision_status,
+                    "vision_cache_hit": vision_cache_hit,
+                    "vision_missing_location_count": vision_missing_location_count,
+                    "unified_context_truncated": unified_context_truncated,
+                    "unified_omitted_location_count": unified_omitted_location_count,
                     "source_char_len": source_char_len,
                     "is_fallback": used_fallback,
                     "outcome": outcome,
                     "usage": {
+                        "vision": vision_usage or telemetry.get("vision_usage"),
                         "topic_id": telemetry.get("topic_id_usage"),
                         "relevance": telemetry.get("relevance_usage"),
                         "generation": telemetry.get("gen_usage"),

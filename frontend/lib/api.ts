@@ -31,6 +31,8 @@ export interface GenerateGameOptions {
   difficulty?: 'Easy' | 'Medium' | 'Hard' | 'Expert'
   source_text?: string | null
   generation_mode?: 'Strict Material Only' | 'AI Enhanced'
+  document_id?: string | null
+  document_token?: string | null
 }
 
 export interface UploadDocumentResponse {
@@ -38,6 +40,11 @@ export interface UploadDocumentResponse {
   text: string
   character_count: number
   word_count: number
+  document_id?: string | null
+  document_token?: string | null
+  has_visual_content?: boolean | null
+  is_scanned_only?: boolean | null
+  unit_count?: number | null
 }
 
 export interface UseHintRequest {
@@ -169,7 +176,24 @@ export async function uploadDocument(file: File): Promise<UploadDocumentResponse
     throw new Error(errorDetail)
   }
 
-  return response.json()
+  const data = (await response.json()) as UploadDocumentResponse
+  const hasDocId =
+    typeof data.document_id === 'string' && data.document_id.trim().length > 0
+  const hasDocToken =
+    typeof data.document_token === 'string' && data.document_token.trim().length > 0
+
+  if (hasDocId !== hasDocToken) {
+    throw new Error(
+      'Document upload returned an incomplete document reference. Please re-upload your file.',
+    )
+  }
+
+  const hasText = typeof data.text === 'string' && data.text.trim().length > 0
+  if (!hasText && !(hasDocId && hasDocToken)) {
+    throw new Error('Uploaded document contains no extractable text or valid reference.')
+  }
+
+  return data
 }
 
 export async function generateGame(
@@ -179,6 +203,17 @@ export async function generateGame(
 ): Promise<GenerateGameResponse> {
   const normalizedTopic = topic ? topic.trim() : null
   const normalizedLevel = (target_level || '').trim() || 'General'
+
+  const hasDocId =
+    typeof options?.document_id === 'string' && options.document_id.trim().length > 0
+  const hasDocToken =
+    typeof options?.document_token === 'string' && options.document_token.trim().length > 0
+
+  if (hasDocId !== hasDocToken) {
+    throw new Error(
+      'Incomplete document reference: both document_id and document_token are required.',
+    )
+  }
 
   const payload: Record<string, unknown> = {
     target_level: normalizedLevel,
@@ -196,6 +231,10 @@ export async function generateGame(
   }
   if (options?.source_text) {
     payload.source_text = options.source_text
+  }
+  if (hasDocId && hasDocToken) {
+    payload.document_id = options!.document_id
+    payload.document_token = options!.document_token
   }
   if (options?.generation_mode) {
     payload.generation_mode = options.generation_mode

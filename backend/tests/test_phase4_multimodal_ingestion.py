@@ -582,10 +582,10 @@ def test_failed_upload_leaves_no_temp_document():
     store = get_temp_document_store()
     store.clear_all()
 
-    scanned_pdf = _make_pdf_with_pages([{"image": True}])
+    blank_pdf = _make_pdf_with_pages([{}])
     resp = client.post(
         "/upload-document",
-        files={"file": ("scanned.pdf", scanned_pdf, "application/pdf")},
+        files={"file": ("blank.pdf", blank_pdf, "application/pdf")},
     )
     assert resp.status_code == 400
     assert store.count() == 0
@@ -815,7 +815,26 @@ def test_pdf_upload_original_bytes_retrievable_and_bound_session_access():
         ],
     )
 
-    with patch("main.generate_gauntlet_with_gemini", return_value=mock_payload):
+    from vision_service import NormalizedVisionItem, VisionExtractionResult
+
+    mock_vision = VisionExtractionResult(
+        document_id=doc_id,
+        status="completed",
+        items=[
+            NormalizedVisionItem(
+                page_number=1,
+                slide_number=None,
+                asset_id=None,
+                source_location="pdf_page:1",
+                ocr_text="Chlorophyll absorbs blue and red light in thylakoids.",
+                visual_description="Labeled chloroplast diagram showing thylakoid stacks.",
+            )
+        ],
+    )
+
+    with patch("gemini_service.extract_visual_context_with_gemini", return_value=mock_vision), patch(
+        "main.generate_gauntlet_with_gemini", return_value=mock_payload
+    ):
         ok_resp = client.post(
             "/generate-game",
             json={

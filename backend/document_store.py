@@ -17,9 +17,9 @@ import shutil
 import tempfile
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Literal
 
 from fastapi import HTTPException
 
@@ -54,6 +54,15 @@ def _safe_unlink(path: Path) -> None:
         pass
 
 
+VisionCacheStatus = Literal[
+    "not_processed",
+    "processing",
+    "completed",
+    "partially_completed",
+    "failed",
+]
+
+
 @dataclass
 class TempDocumentRecord:
     """In-memory descriptor for a stored temporary document upload."""
@@ -67,6 +76,16 @@ class TempDocumentRecord:
     expires_at: float
     bound_session_id: str | None = None
     extracted_doc: Any | None = None
+    vision_status: VisionCacheStatus = "not_processed"
+    vision_result: Any | None = None
+    unified_context: Any | None = None
+    vision_error: str | None = None
+    vision_started_at: float | None = None
+    vision_completed_at: float | None = None
+    evicted: bool = False
+    processing_cond: threading.Condition = field(
+        default_factory=threading.Condition, repr=False, compare=False
+    )
 
 
 class TempDocumentStore:
@@ -199,14 +218,27 @@ class TempDocumentStore:
                     self._atexit_registered = True
         return self._root_dir
 
-    def _evict_record_locked(self, doc_id: str) -> None:
+    @staticmethod
+    def _notify_evicted_records(records: list[TempDocumentRecord]) -> None:
+        """Wake waiters on evicted records after releasing `self._lock` to keep locks disjoint."""
+        for rec in records:
+            with rec.processing_cond:
+                rec.processing_cond.notify_all()
+
+    def _evict_record_locked(self, doc_id: str) -> TempDocumentRecord | None:
         rec = self._records.pop(doc_id, None)
         if rec is None:
-            return
+            return None
+        rec.evicted = True
         self._total_bytes = max(0, self._total_bytes - rec.byte_size)
         _safe_unlink(rec.file_path)
+        return rec
 
-    def _cleanup_expired_locked(self, now: float | None = None) -> int:
+    def _cleanup_expired_locked(
+        self,
+        now: float | None = None,
+        evicted_out: list[TempDocumentRecord] | None = None,
+    ) -> int:
         current = time.monotonic() if now is None else now
         expired_ids = [
             doc_id
@@ -214,13 +246,18 @@ class TempDocumentStore:
             if rec.expires_at <= current
         ]
         for doc_id in expired_ids:
-            self._evict_record_locked(doc_id)
+            evicted = self._evict_record_locked(doc_id)
+            if evicted is not None and evicted_out is not None:
+                evicted_out.append(evicted)
         return len(expired_ids)
 
     def cleanup_expired(self) -> int:
         """Remove all expired document records and unlink their backing files."""
+        evicted: list[TempDocumentRecord] = []
         with self._lock:
-            return self._cleanup_expired_locked()
+            count = self._cleanup_expired_locked(evicted_out=evicted)
+        self._notify_evicted_records(evicted)
+        return count
 
     def put(
         self,
@@ -235,10 +272,11 @@ class TempDocumentStore:
             raise ValueError("Document exceeds temporary storage quota.")
 
         effective_ttl = self._ttl_seconds if ttl_seconds is None else float(ttl_seconds)
+        evicted: list[TempDocumentRecord] = []
 
         with self._lock:
             now = time.monotonic()
-            self._cleanup_expired_locked(now)
+            self._cleanup_expired_locked(now, evicted_out=evicted)
 
             # Evict oldest records until both count and byte budgets allow storage
             while self._records and (
@@ -249,7 +287,9 @@ class TempDocumentStore:
                     self._records,
                     key=lambda did: self._records[did].created_at,
                 )
-                self._evict_record_locked(oldest_id)
+                evicted_rec = self._evict_record_locked(oldest_id)
+                if evicted_rec is not None:
+                    evicted.append(evicted_rec)
 
             root = self._ensure_root_dir()
             document_id = secrets.token_urlsafe(16)
@@ -262,6 +302,7 @@ class TempDocumentStore:
                 target_path.write_bytes(content)
             except Exception:
                 _safe_unlink(target_path)
+                self._notify_evicted_records(evicted)
                 raise
 
             record = TempDocumentRecord(
@@ -276,15 +317,17 @@ class TempDocumentStore:
             )
             self._records[document_id] = record
             self._total_bytes += byte_size
-            return document_id, document_token
+        self._notify_evicted_records(evicted)
+        return document_id, document_token
 
     def _verify_access_locked(
         self,
         document_id: str,
         document_token: str | None,
         session_id: str | None = None,
+        evicted_out: list[TempDocumentRecord] | None = None,
     ) -> TempDocumentRecord:
-        self._cleanup_expired_locked()
+        self._cleanup_expired_locked(evicted_out=evicted_out)
 
         if not document_id or not isinstance(document_id, str):
             raise DocumentNotFoundError()
@@ -318,12 +361,19 @@ class TempDocumentStore:
         Verify ownership token for `document_id` and bind it to `session_id`
         so other sessions cannot reuse the reference.
         """
-        with self._lock:
-            record = self._verify_access_locked(
-                document_id, document_token, session_id=session_id
-            )
-            record.bound_session_id = session_id
-            return record
+        evicted: list[TempDocumentRecord] = []
+        try:
+            with self._lock:
+                record = self._verify_access_locked(
+                    document_id,
+                    document_token,
+                    session_id=session_id,
+                    evicted_out=evicted,
+                )
+                record.bound_session_id = session_id
+                return record
+        finally:
+            self._notify_evicted_records(evicted)
 
     def get_bytes(
         self,
@@ -332,15 +382,22 @@ class TempDocumentStore:
         session_id: str | None = None,
     ) -> bytes:
         """Read stored original document bytes after verifying token & session ownership."""
-        with self._lock:
-            record = self._verify_access_locked(
-                document_id, document_token, session_id=session_id
-            )
-            root = self._ensure_root_dir()
-            resolved = record.file_path.resolve()
-            if resolved.parent != root or not resolved.is_file():
-                raise DocumentNotFoundError()
-            return resolved.read_bytes()
+        evicted: list[TempDocumentRecord] = []
+        try:
+            with self._lock:
+                record = self._verify_access_locked(
+                    document_id,
+                    document_token,
+                    session_id=session_id,
+                    evicted_out=evicted,
+                )
+                root = self._ensure_root_dir()
+                resolved = record.file_path.resolve()
+                if resolved.parent != root or not resolved.is_file():
+                    raise DocumentNotFoundError()
+                return resolved.read_bytes()
+        finally:
+            self._notify_evicted_records(evicted)
 
     def get_metadata(
         self,
@@ -349,42 +406,203 @@ class TempDocumentStore:
         session_id: str | None = None,
     ) -> TempDocumentRecord:
         """Return stored record metadata after verifying token & session ownership."""
-        with self._lock:
-            return self._verify_access_locked(
-                document_id, document_token, session_id=session_id
+        evicted: list[TempDocumentRecord] = []
+        try:
+            with self._lock:
+                return self._verify_access_locked(
+                    document_id,
+                    document_token,
+                    session_id=session_id,
+                    evicted_out=evicted,
+                )
+        finally:
+            self._notify_evicted_records(evicted)
+
+    def get_or_process_unified_context(
+        self,
+        document_id: str,
+        document_token: str | None,
+        processor_fn: Callable[[bytes, Any], tuple[Any | None, Any]],
+        *,
+        session_id: str | None = None,
+    ) -> tuple[Any, bool]:
+        """
+        Return cached or newly computed UnifiedDocumentContext for a document reference.
+
+        Uses per-document coordination (`record.processing_cond`) so the global store
+        lock is never held while running Gemini Vision calls, duplicate concurrent calls
+        on the same document coalesce onto a single execution, and failures or
+        in-flight evictions/expirations clean up and notify waiters deterministically.
+
+        Returns `(unified_context, cache_hit)`.
+        """
+        evicted_initial: list[TempDocumentRecord] = []
+        try:
+            with self._lock:
+                record = self._verify_access_locked(
+                    document_id,
+                    document_token,
+                    session_id=session_id,
+                    evicted_out=evicted_initial,
+                )
+                cond = record.processing_cond
+        finally:
+            self._notify_evicted_records(evicted_initial)
+
+        with cond:
+            while (
+                record.vision_status == "processing"
+                and not record.evicted
+                and time.monotonic() < record.expires_at
+            ):
+                wait_seconds = min(1.0, max(0.0, record.expires_at - time.monotonic()))
+                if wait_seconds <= 0.0:
+                    break
+                cond.wait(timeout=wait_seconds)
+
+            if record.evicted or time.monotonic() >= record.expires_at:
+                raise DocumentNotFoundError()
+
+            if (
+                record.unified_context is not None
+                and record.vision_status in ("completed", "partially_completed", "not_processed")
+            ):
+                return record.unified_context, True
+
+            # Claim single execution slot on this document record
+            record.vision_status = "processing"
+            record.vision_error = None
+            record.vision_started_at = time.monotonic()
+            record.vision_completed_at = None
+
+        # Read bytes, run processor_fn without holding locks, then verify record is still active
+        evicted_during: list[TempDocumentRecord] = []
+        try:
+            try:
+                with self._lock:
+                    active_record = self._verify_access_locked(
+                        document_id,
+                        document_token,
+                        session_id=session_id,
+                        evicted_out=evicted_during,
+                    )
+                    if active_record is not record or record.evicted:
+                        raise DocumentNotFoundError()
+                    raw_bytes = active_record.file_path.read_bytes()
+                    extracted_doc = active_record.extracted_doc
+            finally:
+                self._notify_evicted_records(evicted_during)
+
+            vision_result, unified_context = processor_fn(raw_bytes, extracted_doc)
+
+            # Re-verify record was neither evicted nor expired while processor_fn executed
+            evicted_after: list[TempDocumentRecord] = []
+            try:
+                with self._lock:
+                    current_record = self._verify_access_locked(
+                        document_id,
+                        document_token,
+                        session_id=session_id,
+                        evicted_out=evicted_after,
+                    )
+                    if (
+                        current_record is not record
+                        or record.evicted
+                        or time.monotonic() >= record.expires_at
+                    ):
+                        raise DocumentNotFoundError()
+            finally:
+                self._notify_evicted_records(evicted_after)
+        except BaseException as exc:
+            with cond:
+                record.vision_status = "failed"
+                record.vision_result = None
+                record.unified_context = None
+                record.vision_error = type(exc).__name__
+                record.vision_completed_at = time.monotonic()
+                cond.notify_all()
+            raise
+
+        result_status: VisionCacheStatus = getattr(unified_context, "status", None) or (
+            getattr(vision_result, "status", None) if vision_result is not None else "not_processed"
+        )
+        if result_status not in (
+            "not_processed",
+            "completed",
+            "partially_completed",
+            "failed",
+        ):
+            result_status = "completed"
+
+        with cond:
+            if record.evicted or time.monotonic() >= record.expires_at:
+                record.vision_status = "failed"
+                record.vision_result = None
+                record.unified_context = None
+                record.vision_error = "DocumentNotFoundError"
+                record.vision_completed_at = time.monotonic()
+                cond.notify_all()
+                raise DocumentNotFoundError()
+            record.vision_status = result_status
+            record.vision_result = vision_result
+            record.unified_context = unified_context
+            record.vision_error = (
+                "VisionExtractionFailed" if result_status == "failed" else None
             )
+            record.vision_completed_at = time.monotonic()
+            cond.notify_all()
+
+        return unified_context, False
 
     def delete(self, document_id: str) -> bool:
         """Delete a stored document immediately and unlink its backing file."""
+        evicted: list[TempDocumentRecord] = []
         with self._lock:
             existed = document_id in self._records
-            self._evict_record_locked(document_id)
-            return existed
+            rec = self._evict_record_locked(document_id)
+            if rec is not None:
+                evicted.append(rec)
+        self._notify_evicted_records(evicted)
+        return existed
 
     def count(self) -> int:
+        evicted: list[TempDocumentRecord] = []
         with self._lock:
-            self._cleanup_expired_locked()
-            return len(self._records)
+            self._cleanup_expired_locked(evicted_out=evicted)
+            cnt = len(self._records)
+        self._notify_evicted_records(evicted)
+        return cnt
 
     def total_bytes(self) -> int:
+        evicted: list[TempDocumentRecord] = []
         with self._lock:
-            self._cleanup_expired_locked()
-            return self._total_bytes
+            self._cleanup_expired_locked(evicted_out=evicted)
+            total = self._total_bytes
+        self._notify_evicted_records(evicted)
+        return total
 
     def clear_all(self) -> None:
         """Remove all records and files (intended for tests and cleanup)."""
+        evicted: list[TempDocumentRecord] = []
         with self._lock:
             for doc_id in list(self._records.keys()):
-                self._evict_record_locked(doc_id)
+                rec = self._evict_record_locked(doc_id)
+                if rec is not None:
+                    evicted.append(rec)
+        self._notify_evicted_records(evicted)
 
     def shutdown(self) -> None:
         """Clean up temporary directory and all stored documents on process exit."""
+        evicted: list[TempDocumentRecord] = []
         with self._lock:
             for doc_id in list(self._records.keys()):
-                self._evict_record_locked(doc_id)
+                rec = self._evict_record_locked(doc_id)
+                if rec is not None:
+                    evicted.append(rec)
             if self._root_dir is not None and self._explicit_root is None:
                 shutil.rmtree(self._root_dir, ignore_errors=True)
                 self._root_dir = None
+        self._notify_evicted_records(evicted)
 
 
 _default_store = TempDocumentStore()

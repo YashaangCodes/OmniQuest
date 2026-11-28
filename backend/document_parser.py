@@ -837,7 +837,12 @@ def _extract_docx_container(
     return blocks
 
 
-def _extract_docx_structure(stream: BinaryIO, filename: str) -> ExtractedDocument:
+def _extract_docx_structure(
+    stream: BinaryIO,
+    filename: str,
+    *,
+    allow_visual_only: bool = False,
+) -> ExtractedDocument:
     """Extract DOCX text in document order with ZIP bomb protection and image inventory."""
     audit, media_inventory = _validate_zip_archive(
         stream, filename, required_entry="word/document.xml"
@@ -864,6 +869,30 @@ def _extract_docx_structure(stream: BinaryIO, filename: str) -> ExtractedDocumen
 
         raw_text = "\n\n".join(blocks).strip()
         if not raw_text:
+            if allow_visual_only and registry.assets:
+                unit = DocumentUnitInfo(
+                    unit_type="docx_body",
+                    index=1,
+                    classification="image_only_scanned",
+                    has_text=False,
+                    has_images=True,
+                    image_asset_ids=list(dict.fromkeys(unit_image_ids)),
+                    limitations=list(limitations),
+                )
+                return ExtractedDocument(
+                    filename=filename,
+                    file_format="docx",
+                    text="",
+                    unit_count=1,
+                    units=[unit],
+                    image_assets=registry.assets,
+                    image_occurrences=registry.occurrences,
+                    has_visual_content=True,
+                    requires_vision_processing=True,
+                    is_scanned_only=True,
+                    limitations=limitations,
+                    archive_audit=audit,
+                )
             if registry.assets:
                 raise DocumentParsingError(
                     f"DOCX file '{filename}' contains embedded images but no extractable text."
@@ -1211,7 +1240,12 @@ def _extract_pptx_shape(
     return saw_vision_candidate
 
 
-def _extract_pptx_structure(stream: BinaryIO, filename: str) -> ExtractedDocument:
+def _extract_pptx_structure(
+    stream: BinaryIO,
+    filename: str,
+    *,
+    allow_visual_only: bool = False,
+) -> ExtractedDocument:
     """Extract PPTX text recursively across shapes/groups, charts, speaker notes & images."""
     audit, media_inventory = _validate_zip_archive(
         stream, filename, required_entry="ppt/presentation.xml"
@@ -1291,7 +1325,24 @@ def _extract_pptx_structure(stream: BinaryIO, filename: str) -> ExtractedDocumen
                 slide_blocks.append(f"[Slide {slide_num}]\n" + "\n".join(shape_texts))
 
         raw_text = "\n\n".join(slide_blocks).strip()
+        has_visual = bool(registry.assets) or any(not c.is_complete for c in all_charts)
         if not raw_text:
+            if allow_visual_only and registry.assets:
+                return ExtractedDocument(
+                    filename=filename,
+                    file_format="pptx",
+                    text="",
+                    unit_count=len(units),
+                    units=units,
+                    image_assets=registry.assets,
+                    image_occurrences=registry.occurrences,
+                    charts=all_charts,
+                    has_visual_content=has_visual,
+                    requires_vision_processing=True,
+                    is_scanned_only=True,
+                    limitations=all_limitations,
+                    archive_audit=audit,
+                )
             if registry.assets:
                 raise DocumentParsingError(
                     f"PPTX file '{filename}' contains visual/image slides with no extractable text."
@@ -1299,7 +1350,6 @@ def _extract_pptx_structure(stream: BinaryIO, filename: str) -> ExtractedDocumen
             raise DocumentParsingError(f"PPTX file '{filename}' contains no readable text.")
 
         sanitized = _sanitize_or_raise(raw_text)
-        has_visual = bool(registry.assets) or any(not c.is_complete for c in all_charts)
         return ExtractedDocument(
             filename=filename,
             file_format="pptx",
@@ -1381,9 +1431,9 @@ def extract_document_structure(
     if lower_name.endswith(".pdf"):
         return _extract_pdf_structure(stream, filename, allow_visual_only=allow_visual_only)
     if lower_name.endswith(".docx"):
-        return _extract_docx_structure(stream, filename)
+        return _extract_docx_structure(stream, filename, allow_visual_only=allow_visual_only)
     if lower_name.endswith(".pptx"):
-        return _extract_pptx_structure(stream, filename)
+        return _extract_pptx_structure(stream, filename, allow_visual_only=allow_visual_only)
     if lower_name.endswith(".txt"):
         raw_text = _extract_txt(content, filename)
         sanitized = _sanitize_or_raise(raw_text)
