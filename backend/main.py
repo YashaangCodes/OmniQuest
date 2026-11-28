@@ -23,11 +23,18 @@ from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import ValidationError
 
+import document_parser
 from document_parser import (
     DocumentParsingError,
     FileTooLargeError,
+    extract_document_structure,
     extract_text_from_file,
     get_max_upload_size_bytes,
+)
+from document_store import (
+    DocumentAccessError,
+    DocumentNotFoundError,
+    get_temp_document_store,
 )
 from game_logic import (
     ALLOWED_QUESTION_COUNTS,
@@ -339,6 +346,25 @@ def load_fallback_gauntlet(
 # ---------------------------------------------------------------------------
 
 
+_UPLOAD_READ_CHUNK_BYTES = 64 * 1024
+
+
+async def _read_upload_bounded(file: UploadFile, max_bytes: int, filename: str) -> bytes:
+    """Read an uploaded file in bounded chunks so oversized files fail before buffering in RAM."""
+    buffer = bytearray()
+    while True:
+        chunk = await file.read(_UPLOAD_READ_CHUNK_BYTES)
+        if not chunk:
+            break
+        buffer.extend(chunk)
+        if len(buffer) > max_bytes:
+            max_mb = max_bytes / (1024 * 1024)
+            raise FileTooLargeError(
+                f"File '{filename}' exceeds maximum allowed size of {max_mb:.1f} MB."
+            )
+    return bytes(buffer)
+
+
 @app.post("/upload-document", response_model=UploadDocumentResponse)
 async def upload_document(file: UploadFile = File(...)) -> UploadDocumentResponse:
     """
@@ -356,12 +382,20 @@ async def upload_document(file: UploadFile = File(...)) -> UploadDocumentRespons
     byte_size = 0
     char_count = 0
     word_count = 0
+    unit_count = 0
+    visual_asset_count = 0
+    has_visual_content = False
     outcome = "ok"
+    stored_doc_id: str | None = None
 
     try:
+        max_bytes = document_parser.get_max_upload_size_bytes()
         t_read = time.perf_counter()
         try:
-            content = await file.read()
+            content = await _read_upload_bounded(file, max_bytes, filename)
+        except FileTooLargeError as exc:
+            outcome = type(exc).__name__
+            raise
         except Exception as exc:
             outcome = type(exc).__name__
             raise HTTPException(
@@ -374,7 +408,13 @@ async def upload_document(file: UploadFile = File(...)) -> UploadDocumentRespons
         byte_size = len(content)
         t_parse = time.perf_counter()
         try:
-            extracted_text = extract_text_from_file(content, filename)
+            extracted_doc = extract_document_structure(
+                content, filename, max_bytes=max_bytes
+            )
+            extracted_text = extracted_doc.text
+            unit_count = extracted_doc.unit_count
+            visual_asset_count = len(extracted_doc.image_assets)
+            has_visual_content = extracted_doc.has_visual_content
         except (DocumentParsingError, FileTooLargeError) as exc:
             outcome = type(exc).__name__
             raise
@@ -392,6 +432,22 @@ async def upload_document(file: UploadFile = File(...)) -> UploadDocumentRespons
         finally:
             parse_ms = round((time.perf_counter() - t_parse) * 1000, 2)
 
+        store = get_temp_document_store()
+        try:
+            stored_doc_id, doc_token = store.put(
+                content=content,
+                file_format=extracted_doc.file_format,
+                extracted_doc=extracted_doc,
+            )
+        except Exception as exc:
+            if stored_doc_id is not None:
+                store.delete(stored_doc_id)
+            outcome = type(exc).__name__
+            raise HTTPException(
+                status_code=500,
+                detail="Failed to stage uploaded document for processing.",
+            ) from exc
+
         words = extracted_text.split()
         char_count = len(extracted_text)
         word_count = len(words)
@@ -400,6 +456,8 @@ async def upload_document(file: UploadFile = File(...)) -> UploadDocumentRespons
             text=extracted_text,
             character_count=char_count,
             word_count=word_count,
+            document_id=stored_doc_id,
+            document_token=doc_token,
         )
     finally:
         total_ms = round((time.perf_counter() - (http_start or t_enter)) * 1000, 2)
@@ -412,6 +470,9 @@ async def upload_document(file: UploadFile = File(...)) -> UploadDocumentRespons
                     "byte_size": byte_size,
                     "char_count": char_count,
                     "word_count": word_count,
+                    "unit_count": unit_count,
+                    "has_visual_content": has_visual_content,
+                    "visual_asset_count": visual_asset_count,
                     "read_ms": read_ms,
                     "parse_ms": parse_ms,
                     "total_ms": total_ms,
@@ -463,6 +524,20 @@ def generate_game(request: GenerateGameRequest) -> GenerateGameResponse:
                 status_code=400,
                 detail="Either a topic or an uploaded document must be provided.",
             )
+        if request.document_token and not request.document_id:
+            outcome = "InvalidDocumentReference"
+            raise HTTPException(
+                status_code=400,
+                detail="document_id is required when document_token is provided.",
+            )
+        if request.document_id:
+            try:
+                get_temp_document_store().get_metadata(
+                    request.document_id, request.document_token
+                )
+            except (DocumentAccessError, DocumentNotFoundError) as exc:
+                outcome = type(exc).__name__
+                raise
         validation_ms = round(pydantic_ms + (time.perf_counter() - t_val_start) * 1000, 2)
 
         # Relevance Validation (Provided Topic + Uploaded Document)
@@ -548,6 +623,11 @@ def generate_game(request: GenerateGameRequest) -> GenerateGameResponse:
         t_post = time.perf_counter()
         total_questions = len(payload.gauntlet)
         session_id = store_session(payload, difficulty=request.difficulty)
+        if request.document_id:
+            get_temp_document_store().verify_and_bind_session(
+                request.document_id, request.document_token, session_id
+            )
+            sessions[session_id]["document_id"] = request.document_id
         gen_postprocess_ms = float(telemetry.get("gen_postprocess_ms") or 0.0)
         postprocess_ms = round(gen_postprocess_ms + (time.perf_counter() - t_post) * 1000, 2)
 

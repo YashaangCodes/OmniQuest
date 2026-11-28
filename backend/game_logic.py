@@ -560,6 +560,8 @@ class GenerateGameRequest(BaseModel):
     difficulty: Literal["Easy", "Medium", "Hard", "Expert"] = "Medium"
     source_text: str | None = Field(default=None, max_length=DEFAULT_MAX_DOCUMENT_LENGTH)
     generation_mode: Literal["Strict Material Only", "AI Enhanced"] = "AI Enhanced"
+    document_id: str | None = Field(default=None, max_length=128)
+    document_token: str | None = Field(default=None, max_length=256)
 
     @field_validator("topic", mode="before")
     @classmethod
@@ -733,10 +735,14 @@ class SubmitAnswerResponse(BaseModel):
 
 
 class UploadDocumentResponse(BaseModel):
+    model_config = ConfigDict(exclude_none=True)
+
     filename: str
     text: str
     character_count: int
     word_count: int
+    document_id: str | None = None
+    document_token: str | None = None
 
 
 def has_reasonable_option_length_balance(
