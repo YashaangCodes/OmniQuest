@@ -1166,14 +1166,26 @@ def _extract_pptx_shape(
             image = None
         if image is not None:
             saw_vision_candidate = True
-            partname = str(getattr(getattr(image, "_image_part", None), "partname", "")).lstrip("/")
-            if not partname:
-                filename_attr = getattr(image, "filename", None)
-                partname = f"ppt/media/{filename_attr}" if filename_attr else ""
+            partname = ""
+            try:
+                pic = getattr(shape, "_pic", None)
+                rid = getattr(pic, "blip_rId", None) if pic is not None else None
+                slide_part = getattr(shape, "part", None)
+                if rid and slide_part is not None and hasattr(slide_part, "related_part"):
+                    rel_part = slide_part.related_part(rid)
+                    partname = str(getattr(rel_part, "partname", "")).lstrip("/")
+            except Exception:
+                partname = ""
             norm_member = posixpath.normpath(partname) if partname else None
             meta = media_inventory.get(norm_member) if norm_member else None
             blob = getattr(image, "blob", b"")
             digest = meta["sha256"] if meta else hashlib.sha256(blob).hexdigest()
+            if norm_member is None:
+                for m_path, m_meta in media_inventory.items():
+                    if m_meta.get("sha256") == digest:
+                        norm_member = m_path
+                        meta = m_meta
+                        break
             width = meta.get("width") if meta else None
             height = meta.get("height") if meta else None
             if width is None or height is None:
