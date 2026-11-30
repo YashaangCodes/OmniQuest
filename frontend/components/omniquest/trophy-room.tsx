@@ -46,8 +46,8 @@ export function TrophyRoom({ initialTab = 'trophies', onPlay }: TrophyRoomProps)
   if (!stats) return null
 
   return (
-    <main className="flex-1 min-h-0 overflow-y-auto bg-[#080e20] p-4 sm:p-8">
-      <div className="mx-auto max-w-[1050px] pb-12 space-y-6">
+    <main className="relative flex-1 min-h-0 overflow-y-auto overscroll-contain bg-[#080e20] p-4 sm:p-8">
+      <div className="mx-auto max-w-[1050px] space-y-6">
         {/* Header */}
         <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
           <div>

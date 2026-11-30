@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { OmniQuestApp } from '@/components/omniquest/omniquest-app'
 import { SetupScreen } from '@/components/omniquest/setup-screen'
@@ -44,6 +44,7 @@ describe('Home Screen layout, viewport lock, and SetupScreen cleanup', () => {
     expect(vhIndex).toBeGreaterThan(-1)
     expect(dvhIndex).toBeGreaterThan(vhIndex)
     expect(pctIndex).toBeGreaterThan(dvhIndex)
+    expect(shellBody).toContain('position: relative;')
     expect(shellBody).toContain('min-height: 100%;')
     expect(shellBody).toContain('max-height: 100%;')
     expect(shellBody).toContain('overflow: hidden;')
@@ -65,13 +66,37 @@ describe('Home Screen layout, viewport lock, and SetupScreen cleanup', () => {
 
     const sideNav = container.querySelector('aside')
     expect(sideNav).toBeInTheDocument()
-    expect(sideNav).toHaveClass('h-full', 'lg:flex', 'flex-col')
+    expect(sideNav).toHaveClass('h-full', 'min-h-0', 'overflow-hidden', 'lg:flex', 'flex-col')
+
+    const sidebarBody = sideNav?.querySelector('.sidebar-body')
+    expect(sidebarBody).toBeInTheDocument()
+    expect(sidebarBody).toHaveClass('flex-1', 'min-h-0', 'overflow-hidden')
+    expect(sidebarBody).not.toHaveClass('overflow-y-auto')
+
+    for (const navLabel of [
+      'Home',
+      'Play Arena',
+      'Trophy Room',
+      'Game History',
+      'How to Play',
+      'Settings',
+    ]) {
+      expect(
+        within(sideNav as HTMLElement).getByRole('button', { name: new RegExp(navLabel, 'i') }),
+      ).toBeInTheDocument()
+    }
 
     const scrollContainer = screen.getByTestId('setup-scroll-container')
-    expect(scrollContainer).toHaveClass('flex-1', 'min-h-0', 'overflow-y-auto')
+    expect(scrollContainer).toHaveClass('relative', 'flex-1', 'min-h-0', 'overflow-y-auto', 'overscroll-contain')
+    expect(scrollContainer.firstElementChild).not.toHaveClass('pb-8')
+
+    const fileInputEl = container.querySelector('#reference-material-input')
+    expect(fileInputEl).toBeInTheDocument()
+    expect(fileInputEl).toHaveClass('sr-only', 'left-0', 'top-0')
+    expect(fileInputEl?.parentElement).toHaveClass('relative')
 
     const mainGrid = screen.getByTestId('setup-main-grid')
-    expect(mainGrid).toHaveClass('xl:grid-cols-[minmax(0,1fr)_310px]')
+    expect(mainGrid).toHaveClass('items-start', 'xl:grid-cols-[minmax(0,1fr)_310px]')
 
     const howToButtons = screen.getAllByRole('button', { name: /How to play/i })
     fireEvent.click(howToButtons[howToButtons.length - 1])
@@ -121,9 +146,17 @@ describe('Home Screen layout, viewport lock, and SetupScreen cleanup', () => {
     expect(enhancedButton).toHaveClass('selected')
   })
 
-  it('applies min-h-0 to TrophyRoom scroll container for consistent flex scrolling', () => {
+  it('applies min-h-0 to TrophyRoom scroll container without redundant bottom padding', () => {
     const { container } = render(<TrophyRoom initialTab="trophies" />)
     const mainEl = container.querySelector('main')
-    expect(mainEl).toHaveClass('flex-1', 'min-h-0', 'overflow-y-auto')
+    expect(mainEl).toHaveClass('relative', 'flex-1', 'min-h-0', 'overflow-y-auto', 'overscroll-contain')
+    expect(mainEl?.firstElementChild).not.toHaveClass('pb-12')
+  })
+
+  it('defines responsive viewport-height rules for the sidebar in globals.css without overflow scrollbars', () => {
+    const cssPath = path.resolve(process.cwd(), 'app', 'globals.css')
+    const css = fs.readFileSync(cssPath, 'utf-8')
+    expect(css).toContain('@media (max-height: 760px)')
+    expect(css).toContain('@media (max-height: 640px)')
   })
 })

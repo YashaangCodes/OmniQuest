@@ -109,62 +109,66 @@ function SideNav({
   const nextLevelIp = stats ? stats.nextLevelIp : 1000
 
   return (
-    <aside className="hidden w-[236px] shrink-0 flex-col border-r border-[#1c2745] bg-[#0a1024] lg:flex h-full select-none">
-      <div className="flex h-[82px] items-center border-b border-[#1c2745] px-7 shrink-0">
+    <aside className="hidden w-[236px] shrink-0 flex-col border-r border-[#1c2745] bg-[#0a1024] lg:flex h-full min-h-0 overflow-hidden select-none">
+      <div className="sidebar-header flex items-center border-b border-[#1c2745] px-7 shrink-0">
         <Logo />
       </div>
 
-      <div className="flex-1 px-4 py-7 overflow-y-auto">
-        <p className="eyebrow px-3 pb-4">Main menu</p>
-        <div className="space-y-1.5">
-          {navItems.map(({ label, icon: Icon, action, badge }) => {
-            const isActive =
-              (currentView === 'setup' && (label === 'Home' || label === 'Play Arena')) ||
-              (currentView === 'trophies' && currentTab === 'trophies' && label === 'Trophy Room') ||
-              (currentView === 'trophies' && currentTab === 'history' && label === 'Game History')
+      <div className="sidebar-body flex-1 min-h-0 flex flex-col justify-between overflow-hidden">
+        <div>
+          <p className="eyebrow sidebar-section-label px-3">Main menu</p>
+          <div className="sidebar-nav-list flex flex-col gap-1.5">
+            {navItems.map(({ label, icon: Icon, action, badge }) => {
+              const isActive =
+                (currentView === 'setup' && (label === 'Home' || label === 'Play Arena')) ||
+                (currentView === 'trophies' && currentTab === 'trophies' && label === 'Trophy Room') ||
+                (currentView === 'trophies' && currentTab === 'history' && label === 'Game History')
 
-            return (
-              <button
-                key={label}
-                type="button"
-                onClick={action}
-                className={`nav-item ${isActive ? 'active' : ''}`}
-              >
-                <Icon size={18} />
-                <span>{label}</span>
-                {badge && (
-                  <span className="ml-auto rounded-md bg-[#e9ad43] px-1.5 text-[10px] font-black text-[#161326]">
-                    {badge}
-                  </span>
-                )}
-              </button>
-            )
-          })}
+              return (
+                <button
+                  key={label}
+                  type="button"
+                  onClick={action}
+                  className={`nav-item shrink-0 ${isActive ? 'active' : ''}`}
+                >
+                  <Icon size={18} />
+                  <span>{label}</span>
+                  {badge && (
+                    <span className="ml-auto rounded-md bg-[#e9ad43] px-1.5 text-[10px] font-black text-[#161326]">
+                      {badge}
+                    </span>
+                  )}
+                </button>
+              )
+            })}
+          </div>
         </div>
 
-        <div className="my-7 h-px bg-[#1c2745]" />
+        <div className="shrink-0">
+          <div className="sidebar-divider h-px bg-[#1c2745]" />
 
-        {/* Real Guest Player Progress Card */}
-        <p className="eyebrow px-3 pb-4">Your progress</p>
-        <div className="progress-card">
-          <div className="mb-2 flex items-center justify-between">
-            <span className="text-xs text-[#aeb8d1]">Arena level</span>
-            <span className="text-xs font-bold text-[#75e9ae] font-mono">{levelText}</span>
-          </div>
-          <div className="h-1.5 overflow-hidden rounded-full bg-[#1e2948]">
-            <div
-              className="h-full rounded-full bg-gradient-to-r from-[#7153ed] to-[#78e9af] transition-all duration-300"
-              style={{ width: `${progressPercent}%` }}
-            />
-          </div>
-          <div className="mt-2 flex justify-between text-[10px] text-[#66718d] font-mono">
-            <span>{currentIp.toLocaleString()} IP</span>
-            <span>{nextLevelIp.toLocaleString()} IP</span>
+          {/* Real Guest Player Progress Card */}
+          <p className="eyebrow sidebar-section-label px-3">Your progress</p>
+          <div className="progress-card">
+            <div className="mb-2 flex items-center justify-between">
+              <span className="text-xs text-[#aeb8d1]">Arena level</span>
+              <span className="text-xs font-bold text-[#75e9ae] font-mono">{levelText}</span>
+            </div>
+            <div className="h-1.5 overflow-hidden rounded-full bg-[#1e2948]">
+              <div
+                className="h-full rounded-full bg-gradient-to-r from-[#7153ed] to-[#78e9af] transition-all duration-300"
+                style={{ width: `${progressPercent}%` }}
+              />
+            </div>
+            <div className="mt-2 flex justify-between text-[10px] text-[#66718d] font-mono">
+              <span>{currentIp.toLocaleString()} IP</span>
+              <span>{nextLevelIp.toLocaleString()} IP</span>
+            </div>
           </div>
         </div>
       </div>
 
-      <div className="border-t border-[#1c2745] p-5 shrink-0">
+      <div className="sidebar-footer border-t border-[#1c2745] shrink-0">
         <div className="flex items-center justify-between text-[10px] font-bold text-[#65718d]">
           <span>OMNIQUEST v0.9</span>
           <span className="flex items-center gap-1.5 text-[#71e9ab]">

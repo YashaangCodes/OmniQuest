@@ -275,9 +275,9 @@ export function SetupScreen({ onStart, onHowTo }: SetupScreenProps) {
   return (
     <div
       data-testid="setup-scroll-container"
-      className="flex-1 min-h-0 overflow-y-auto px-4 py-4 sm:px-6 sm:py-5 lg:px-8"
+      className="relative flex-1 min-h-0 overflow-y-auto overscroll-contain px-4 py-4 sm:px-6 sm:py-5 lg:px-8"
     >
-      <div className="mx-auto max-w-[1080px] space-y-5 pb-8">
+      <div className="mx-auto max-w-[1080px] space-y-5">
         {/* Hero Section */}
         <section className="hero relative overflow-hidden rounded-2xl border border-[#2c3a63] p-5 sm:p-7 min-h-[210px]">
           <div className="hero-orbit orbit-one" aria-hidden="true" />
@@ -323,7 +323,7 @@ export function SetupScreen({ onStart, onHowTo }: SetupScreenProps) {
         {/* Configuration Hub & Daily Challenge Grid */}
         <div
           data-testid="setup-main-grid"
-          className="grid gap-5 xl:grid-cols-[minmax(0,1fr)_310px]"
+          className="grid items-start gap-5 xl:grid-cols-[minmax(0,1fr)_310px]"
         >
           {/* Main Configuration Panel */}
           <section className="panel p-5 sm:p-6">
@@ -449,7 +449,7 @@ export function SetupScreen({ onStart, onHowTo }: SetupScreenProps) {
               </div>
 
               {/* Reference Material Upload */}
-              <div>
+              <div className="relative">
                 <div className="field-label mb-1.5 flex items-center justify-between">
                   <span>Reference material</span>
                   <span className="font-normal normal-case tracking-normal text-[#697593]">
@@ -462,7 +462,7 @@ export function SetupScreen({ onStart, onHowTo }: SetupScreenProps) {
                   ref={fileInputRef}
                   type="file"
                   accept=".pdf,.docx,.pptx,.txt"
-                  className="sr-only"
+                  className="sr-only left-0 top-0"
                   onChange={handleFileChange}
                 />
 

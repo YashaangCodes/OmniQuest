@@ -205,8 +205,8 @@ export function ResultsScreen({
   const unlockedPerfectRecall = answers.length > 0 && accuracy === 100
 
   return (
-    <main className="results-bg flex-1 min-h-0 overflow-y-auto p-4 sm:p-10">
-      <div className="mx-auto max-w-[920px] pb-12">
+    <main className="results-bg relative flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 sm:p-10">
+      <div className="mx-auto max-w-[920px]">
         {/* Header with Status Trophy/Badge */}
         <div className="mb-8 text-center">
           <div
