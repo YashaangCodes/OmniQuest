@@ -131,7 +131,7 @@ def reset_cold_start_tracking() -> None:
         _has_served_generate_request = False
 
 
-app = FastAPI(title="OmniQuest v0.9", version="0.9.0")
+app = FastAPI(title="OmniQuest v1.0", version="1.0.0")
 
 # Allow the local Next.js frontend to call this API during development.
 # Support production deployments by allowing an optional FRONTEND_ORIGIN.
