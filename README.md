@@ -24,11 +24,19 @@
 
 Explore the OmniQuest learning arena, from configuring a custom gauntlet to tracking achievements and reviewing performance.
 
-\<p align="center">   \<img src="assets/screenshots/home.png" width="49%" alt="OmniQuest Home and Setup Hub" />   \<img src="assets/screenshots/gameplay.png" width="49%" alt="OmniQuest Gameplay Arena" /> \</p>
+<p align="center">
+  <img src="assets/screenshots/home.png" width="49%" alt="OmniQuest Home and Setup Hub" />
+  <img src="assets/screenshots/gameplay.png" width="49%" alt="OmniQuest Gameplay Arena" />
+</p>
 
-\<p align="center">   \<img src="assets/screenshots/results.png" width="49%" alt="OmniQuest Game Results" />   \<img src="assets/screenshots/trophy-room.png" width="49%" alt="OmniQuest Trophy Room and Game History" /> \</p>
+<p align="center">
+  <img src="assets/screenshots/results.png" width="49%" alt="OmniQuest Game Results" />
+  <img src="assets/screenshots/trophy-room.png" width="49%" alt="OmniQuest Trophy Room and Game History" />
+</p>
 
-\<p align="center">   \<a href="[https://omniquest-ai.vercel.app](https://omniquest-ai.vercel.app)">\<strong>🚀 Try OmniQuest Live\</strong>\</a> \</p>
+<p align="center">
+  <a href="https://omniquest-ai.vercel.app"><strong>🚀 Try OmniQuest Live</strong></a>
+</p>
 
 
 ---
