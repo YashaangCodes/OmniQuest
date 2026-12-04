@@ -28,9 +28,8 @@ Explore the OmniQuest learning arena, from configuring a custom gauntlet to trac
 
 \<p align="center">   \<img src="assets/screenshots/results.png" width="49%" alt="OmniQuest Game Results" />   \<img src="assets/screenshots/trophy-room.png" width="49%" alt="OmniQuest Trophy Room and Game History" /> \</p>
 
-\<p align="center">
-&#x20; \<a href="[https://omniquest-ai.vercel.app](https://omniquest-ai.vercel.app)">\<strong>🚀 Try OmniQuest Live\</strong>\</a>
-\</p>
+\<p align="center">   \<a href="[https://omniquest-ai.vercel.app](https://omniquest-ai.vercel.app)">\<strong>🚀 Try OmniQuest Live\</strong>\</a> \</p>
+
 
 ---
 
